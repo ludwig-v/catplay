@@ -903,7 +903,10 @@ impl AirPlayReceiver {
         let mut timing_remote = self.peer_ip;
         timing_remote.set_port(data.timing_port);
 
-        let (timing_client, media_clock) = TimingClient::new();
+        let (mut timing_client, media_clock) = TimingClient::new();
+        if self.features.contains(AirPlayFeature::CAR) && self.wireless {
+            timing_client.allow_wireless_holdover();
+        }
         let (timing_client, timing_bind, _) = UdpHelper::connect(timing_remote, timing_client)?;
 
         let mut events = None;

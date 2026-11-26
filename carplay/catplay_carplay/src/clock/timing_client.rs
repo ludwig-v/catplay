@@ -18,6 +18,8 @@ pub struct TimingClient {
 
     last_sent: Option<Instant>,
     last_response: Option<Instant>,
+    wireless_holdover: bool,
+    in_holdover: bool,
     sent_pings: u64,
     pending_send: bool,
 
@@ -41,6 +43,8 @@ impl TimingClient {
             clock,
             last_sent: None,
             last_response: None,
+            wireless_holdover: false,
+            in_holdover: false,
             sent_pings: 0,
             pending_send: false,
 
@@ -50,10 +54,14 @@ impl TimingClient {
         (me, proxy)
     }
 
-    fn feed(&self, clock: &mut MediaClockSession<ClockMonotonic>, data: &[u8]) {
+    pub fn allow_wireless_holdover(&mut self) {
+        self.wireless_holdover = true;
+    }
+
+    fn feed(&self, clock: &mut MediaClockSession<ClockMonotonic>, data: &[u8]) -> bool {
         let resp = RtcpTimeSyncPacket::parse(data);
         let Some(resp) = resp else {
-            return;
+            return false;
         };
 
         clock.feed(resp);
@@ -62,6 +70,7 @@ impl TimingClient {
         }
 
         trace!("Received timing response: {resp:?}");
+        true
     }
 
     pub fn sleep_random(&mut self) -> Duration {
@@ -91,8 +100,12 @@ impl UdpSession for TimingClient {
 
     fn on_datagram(&mut self, data: &mut [u8], _peer: SocketAddr, _sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
         let mut clock = self.clock.lock().unwrap();
-        self.feed(&mut clock, data);
-        self.last_response.replace(Instant::now());
+        if self.feed(&mut clock, data) {
+            self.last_response.replace(Instant::now());
+            if std::mem::take(&mut self.in_holdover) {
+                log::info!("Wireless timing responses resumed");
+            }
+        }
         Ok(())
     }
 
@@ -109,7 +122,15 @@ impl UdpSession for TimingClient {
         if let Some(last_response) = self.last_response
             && now - last_response > Self::TIMEOUT
         {
-            return Err(RtspError::KeepAliveTimeout);
+            if !self.wireless_holdover || !clock.is_ready() {
+                return Err(RtspError::KeepAliveTimeout);
+            }
+            // The media clock continues from its last synchronization. Continue
+            // UDP probes; RTSP EOF and TEARDOWN still terminate the session.
+            if !self.in_holdover {
+                warn!("Wireless timing replies overdue; continuing with synchronized media clock");
+                self.in_holdover = true;
+            }
         }
 
         if let Some(start) = self.start
@@ -152,5 +173,30 @@ impl EventSleeper for TimingClient {
         event_select!(deadline(sleep_until_time));
         self.pending_send = true;
         Some(EventToken(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wireless_clock_survives_lost_replies_only_after_sync() {
+        let (mut client, _) = TimingClient::new();
+        client.allow_wireless_holdover();
+        let old = Instant::now() - Duration::from_secs(12);
+        client.start = Some(old);
+        assert!(matches!(client.reconcile(None), Err(RtspError::KeepAliveTimeout)));
+
+        for _ in 0..5 {
+            let t = client.clock.lock().unwrap().create_ping().t3;
+            let data = RtcpTimeSyncPacket::build_response(t, t, t).serialize();
+            assert!(client.feed(&mut client.clock.lock().unwrap(), &data));
+        }
+        assert!(client.clock.lock().unwrap().is_ready());
+        client.last_response = Some(old);
+        client.reconcile(None).unwrap();
+        assert!(client.in_holdover);
+        client.wireless_holdover = false;
+        assert!(matches!(client.reconcile(None), Err(RtspError::KeepAliveTimeout)));
     }
 }
