@@ -225,6 +225,25 @@ impl PacketCoder {
 }
 
 impl PacketCoder {
+    /// Read the next packet from a continuous stream, reporting rejected frames.
+    /// Incomplete frames stay buffered until the next read.
+    pub fn next_stream_packet(src: &mut BytesMut, mut rejected: impl FnMut(PacketCoderError)) -> Option<PacketOrDetect> {
+        let mut coder = Self::new(false);
+        loop {
+            match coder.decode(src) {
+                Ok(packet) => return packet,
+                Err(error) => {
+                    // decode() consumes an entire iAP2 frame before checking its
+                    // payload. Other errors leave the invalid start marker in place.
+                    if !matches!(error, PacketCoderError::PayloadChecksumInvalid { .. }) {
+                        src.advance(1);
+                    }
+                    rejected(error);
+                }
+            }
+        }
+    }
+
     pub fn new(throw_on_incomplete_packets: bool) -> Self {
         Self {
             streaming_mode: !throw_on_incomplete_packets,
@@ -467,6 +486,63 @@ mod tests {
             coder.decode(&mut buffer),
             Err(PacketCoderError::HeaderChecksumInvalid { .. })
         ));
+    }
+
+    #[test]
+    fn stream_delivers_the_following_ack_across_every_read_split() {
+        let ack = PacketOrDetect::Packet(Packet::new_ack(ModSeq(18), ModSeq(41), 0, None));
+        let mut bad_header = encode(ack.clone());
+        bad_header[8] ^= 1;
+        let mut bad_payload = encode(PacketOrDetect::Packet(Packet::new_ack(
+            ModSeq(17),
+            ModSeq(40),
+            10,
+            Some(vec![1, 2]),
+        )));
+        *bad_payload.last_mut().unwrap() ^= 1;
+        let mut wire = bad_header;
+        wire.extend(bad_payload);
+        wire.extend(encode(ack.clone()));
+        for split in 0..=wire.len() {
+            let mut src = BytesMut::new();
+            let mut packets = Vec::new();
+            let mut errors = Vec::new();
+            for chunk in [&wire[..split], &wire[split..]] {
+                src.extend_from_slice(chunk);
+                while let Some(packet) = PacketCoder::next_stream_packet(&mut src, |err| errors.push(err)) {
+                    packets.push(packet);
+                }
+            }
+            assert_eq!(packets, [ack.clone()], "split={split}");
+            assert!(matches!(
+                &errors[..],
+                [
+                    PacketCoderError::HeaderChecksumInvalid { .. },
+                    PacketCoderError::PayloadChecksumInvalid { .. }
+                ]
+            ));
+            assert!(src.is_empty());
+        }
+    }
+
+    #[cfg(feature = "lingo")]
+    #[test]
+    fn stream_recovers_from_rejected_legacy_frame_before_detect_and_ack() {
+        let ack = PacketOrDetect::Packet(Packet::new_ack(ModSeq(18), ModSeq(41), 0, None));
+        let mut src = BytesMut::from(&[0x55, 0, 0, 0, 0x55, 2, 0, 0xee, 0][..]);
+        src.extend(encode(PacketOrDetect::Detect));
+        src.extend(encode(ack.clone()));
+        let mut errors = Vec::new();
+        assert_eq!(
+            PacketCoder::next_stream_packet(&mut src, |err| errors.push(err)),
+            Some(PacketOrDetect::Detect)
+        );
+        assert!(matches!(
+            &errors[..],
+            [PacketCoderError::Legacy(_), PacketCoderError::LegacyChecksumInvalid]
+        ));
+        assert_eq!(PacketCoder::next_stream_packet(&mut src, |_| panic!("unexpected error")), Some(ack));
+        assert!(src.is_empty());
     }
 
     #[test]

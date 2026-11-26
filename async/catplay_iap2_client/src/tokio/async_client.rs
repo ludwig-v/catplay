@@ -305,11 +305,19 @@ impl AsyncClient {
     pub fn read_frame_buf(&mut self, buf: &[u8]) {
         self.rx_buf.extend_from_slice(buf);
 
-        while let Ok(Some(packet)) = self.coder.decode(&mut self.rx_buf) {
+        let mut first_error = None;
+        let mut rejected = 0usize;
+        while let Some(packet) = PacketCoder::next_stream_packet(&mut self.rx_buf, |error| {
+            first_error.get_or_insert(error);
+            rejected += 1;
+        }) {
             #[cfg(debug_assertions)]
             debug!("Forwarding packet to link handler: <- {packet:?}");
             self.link.lock().unwrap().read(packet);
             self.notify.notify();
+        }
+        if let Some(error) = first_error {
+            warn!("iAP RX {:?}: rejected {rejected} frame(s), first error: {error}", self.remote);
         }
     }
 
