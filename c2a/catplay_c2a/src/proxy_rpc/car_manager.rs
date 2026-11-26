@@ -56,7 +56,6 @@ pub struct CarManager {
     tx_queue: VecDeque<BoxFuture<'static, RtspResult<()>>>,
     pending_screen_setup: Option<oneshot::Receiver<TeardownGuard<ScreenTransmitProxy>>>,
 
-    error: Option<CarManagerError>,
     proxy_rx: mpsc::UnboundedReceiver<TxAdapterOp>,
 }
 
@@ -69,8 +68,6 @@ struct IphonePeer {
 enum CarManagerError {
     #[error("iPhone did not respond to command {0}, violating TX session sanity")]
     IphoneCommandTimeout(CommandType),
-    #[error("iPhone disconnected while command proxies were inflight")]
-    IphoneDisconnectedDuringProxy,
 
     #[error("Car failed to respond to RTSP command: {0}")]
     CarFailedToRespond(RtspError),
@@ -113,7 +110,6 @@ impl CarManager {
             night_mode: *info.night_mode.clone().unwrap_or_default(),
             modes: ModesArbiter::new(&info.modes),
             initial_screen_steal_attempted: false,
-            error: None,
             pending_screen_setup: Default::default(),
             car_state: car,
             proxy_rx,
@@ -207,9 +203,6 @@ impl CarManager {
             return Err(err)?;
         }
 
-        if let Some(err) = self.error.clone() {
-            return Err(err)?;
-        }
 
         if let Some(tx_current) = self.tx_current.as_mut()
             && let Some(Err(err)) = tx_current.as_ref()
@@ -370,12 +363,6 @@ impl CarManager {
         );
     }
 
-    fn sanity_error(&mut self, error: CarManagerError) {
-        if self.error.is_none() {
-            self.error.replace(error);
-        }
-    }
-
     pub fn dispatch_tx_op(&mut self, op: TxAdapterOp) {
         match op {
             TxAdapterOp::IphoneConnected { handle } => {
@@ -455,14 +442,7 @@ impl CarManager {
 
     pub fn on_peer_disconnect(&mut self) {
         debug!("iPhone gone?");
-        if let Some(peer) = self.iphone_peer.take() {
-            // If iPhone happened to disconnect while we were proxying commands
-            // treat this as a hard sanity error
-            if !peer.car_to_iphone_proxy.is_empty() {
-                // TODO: this should use recover_inflight
-                // but for now there's no API to deconstruct FuturesOrdered into parts to access the tasks
-                self.sanity_error(CarManagerError::IphoneDisconnectedDuringProxy);
-            }
+        if self.iphone_peer.take().is_some() {
             warn!("modes.on_peer_disconnect()");
             self.modes.on_peer_disconnect();
         }

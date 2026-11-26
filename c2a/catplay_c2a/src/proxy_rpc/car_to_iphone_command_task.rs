@@ -99,3 +99,13 @@ impl Future for CarToIphoneCommandTask {
         }
     }
 }
+
+// A phone disconnect cancels outstanding proxies. Complete each remaining NAC
+// request on its existing event socket before accepting the next phone session.
+impl Drop for CarToIphoneCommandTask {
+    fn drop(&mut self) {
+        if let Some(cmd) = self.cmd.as_mut() {
+            cmd.respond_err();
+        }
+    }
+}
