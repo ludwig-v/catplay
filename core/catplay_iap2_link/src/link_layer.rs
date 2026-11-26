@@ -210,7 +210,7 @@ impl LinkLayer {
 
     fn trace_packet(&mut self, outgoing: bool, packet: &PacketOrDetect) {
         #[cfg(feature = "tracing")]
-        {
+        if self.tracer.is_enabled() {
             let packet = packet.clone();
 
             if outgoing {

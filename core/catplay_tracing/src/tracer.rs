@@ -58,6 +58,10 @@ impl SessionTracer {
         &self.logger
     }
 
+    pub fn is_enabled(&self) -> bool {
+        log::Log::enabled(&self.logger, &log::Metadata::builder().level(log::Level::Trace).build())
+    }
+
     pub fn log_path(&self) -> &std::path::Path {
         &self.log_path
     }
@@ -75,6 +79,10 @@ pub struct SessionTracer;
 
 #[cfg(not(feature = "std"))]
 impl SessionTracer {
+    pub fn is_enabled(&self) -> bool {
+        false
+    }
+
     pub fn enable_globally() {}
 
     pub fn disable_globally() {}
@@ -95,6 +103,7 @@ fn session_tracer_flushes_on_drop_and_st_macros_write() {
 
     {
         let tracer = SessionTracer::new("session-tracer");
+        assert!(tracer.is_enabled());
         path = tracer.log_path().to_path_buf();
         crate::stinfo!(tracer, "session-info {}", 11);
         crate::sterror!(tracer, target: "session::target", "session-error {}", 22);
@@ -107,4 +116,5 @@ fn session_tracer_flushes_on_drop_and_st_macros_write() {
 
     let _ = std::fs::remove_file(path);
     SessionTracer::disable_globally();
+    assert!(!SessionTracer::new("disabled").is_enabled());
 }
