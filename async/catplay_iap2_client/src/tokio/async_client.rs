@@ -302,6 +302,10 @@ impl AsyncClient {
         Ok(())
     }
 
+    pub fn set_carplay_usb_active(&mut self, active: bool) {
+        self.link.lock().unwrap().set_carplay_usb_active(active && self.remote == CsmRemote::UsbGadget);
+    }
+
     pub fn read_frame_buf(&mut self, buf: &[u8]) {
         self.rx_buf.extend_from_slice(buf);
 

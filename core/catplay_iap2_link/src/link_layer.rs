@@ -77,6 +77,7 @@ pub enum LinkEvent {
 pub struct LinkLayer {
     /// We are either a server(host) or an accessory.
     server: bool,
+    keep_active_usb: bool,
     status: LinkStatus,
     callback: Box<dyn Fn(LinkEvent) + Send>,
     lsp_negotiator: Box<dyn LSPNegotiator>,
@@ -95,7 +96,6 @@ pub struct LinkLayer {
     /// Retransmission control
     out_of_order: BTreeMap<u8, Packet>,
     retransmit_map: BTreeMap<u8, RetransmitEntry>,
-    eak: EakState,
 
     /// Retransmission control for SYN(client),
     syn_ack_received: bool,
@@ -119,7 +119,7 @@ pub struct LinkLayer {
 struct PendingAck {
     unacked_packets: usize,
     deadline: Option<ClockInstant>,
-    out_of_order_ids: Vec<u8>,
+    report_out_of_order: bool,
     needs_detect_acknowledge: bool,
     force: bool,
 }
@@ -128,41 +128,13 @@ impl PendingAck {
     pub fn reset(&mut self) {
         *self = Self::default()
     }
-
-    pub fn add_out_of_order_seq(&mut self, seq: u8) {
-        if !self.out_of_order_ids.contains(&seq) {
-            self.out_of_order_ids.push(seq);
-        }
-    }
 }
 
-#[derive(Default, Debug)]
-struct EakState {
-    missing_psns: Vec<u8>,
-}
-
-impl EakState {
-    fn is_active(&self) -> bool {
-        !self.missing_psns.is_empty()
-    }
-
-    fn begin_recovery(&mut self, missing_psns: &[u8]) {
-        self.missing_psns.clear();
-        self.missing_psns.extend_from_slice(missing_psns);
-    }
-
-    fn clear(&mut self) {
-        self.missing_psns.clear();
-    }
-
-    fn next_missing_psn(&self) -> Option<u8> {
-        self.missing_psns.first().copied()
-    }
-}
 #[derive(Debug)]
 pub(crate) struct RetransmitEntry {
     pub packet: Packet,
-    pub _sent_at: ClockInstant,
+    pub sent_at: ClockInstant,
+    pub received_out_of_order: bool,
     pub retry_count: u8,
     pub timeout_deadline: ClockInstant,
 }
@@ -245,7 +217,11 @@ impl LinkLayer {
             return;
         }
 
-        let next = if self.eak.is_active() {
+        let next = if self
+            .retransmit_map
+            .values()
+            .any(|entry| entry.received_out_of_order)
+        {
             LinkStatus::Recovery
         } else if self.is_window_writable() {
             LinkStatus::Writable
@@ -268,6 +244,7 @@ impl LinkLayer {
         let negotiation = Negotiation::new(lsp_negotiator.start());
         let mut me = Self {
             server,
+            keep_active_usb: false,
             lsp_negotiator,
             negotiation,
             local_lsp: LSPPayload::negotiating(),
@@ -288,7 +265,6 @@ impl LinkLayer {
 
             out_of_order: BTreeMap::new(),
             retransmit_map: BTreeMap::new(),
-            eak: EakState::default(),
             syn_ack_received: false,
             syn_transmitted: None,
             detect_last_transmit: None,
@@ -363,7 +339,8 @@ impl LinkLayer {
             packet.header.seq.0,
             RetransmitEntry {
                 packet: packet.clone(),
-                _sent_at: now,
+                sent_at: now,
+                received_out_of_order: false,
                 retry_count: 0,
                 timeout_deadline: timeout,
             },
@@ -400,16 +377,54 @@ impl LinkLayer {
             .map(|s| s.id)
     }
 
-    fn next_retransmit_seq(&self, now: ClockInstant) -> Option<u8> {
-        if let Some(seq) = self.eak.next_missing_psn() {
-            return self.retransmit_map.contains_key(&seq).then_some(seq);
-        }
+    pub fn set_carplay_usb_active(&mut self, active: bool) {
+        self.keep_active_usb = active;
+    }
 
-        self.retransmit_map
-            .iter()
-            .filter(|(_, entry)| now >= entry.timeout_deadline)
-            .min_by_key(|(_, entry)| entry.timeout_deadline)
-            .map(|(&seq, _)| seq)
+    fn next_retry(&self) -> Option<(u8, ClockInstant)> {
+        let base = self.peer_ack.map_or(0, |ack| ack.0);
+        // Once the retry budget is exhausted, probe the missing sequence alone.
+        // Both the scheduler and the deadline calculation must select the same entry.
+        if self.keep_active_usb && let Some(seq) = self.peer_ack.map(|ack| (ack + 1).0)
+            && let Some(head) = self.retransmit_map.get(&seq)
+            && head.retry_count >= self.local_lsp.max_retransmissions
+            && head.packet.header.control.is_ack()
+        {
+            return Some((seq, head.timeout_deadline));
+        }
+        self.retransmit_map.iter().filter(|(_, e)| !e.received_out_of_order)
+            .min_by_key(|(seq, e)| (e.timeout_deadline, seq.wrapping_sub(base)))
+            .map(|(&seq, e)| (seq, e.timeout_deadline))
+    }
+
+    fn next_retransmit_seq(&self, now: ClockInstant) -> Option<u8> {
+        self.next_retry().filter(|(_, deadline)| now >= *deadline).map(|(seq, _)| seq)
+    }
+
+    fn receive_eak(&mut self, ack: ModSeq8, reported: &[u8]) {
+        // EAK lists packets held by the receiver beyond a gap. They stay in the
+        // send window until the cumulative ACK passes them.
+        let mut furthest = 0;
+        for &seq in reported {
+            let distance = seq.wrapping_sub(ack.0);
+            if distance > 1
+                && distance <= self.peer_lsp.max_outgoing
+                && let Some(entry) = self.retransmit_map.get_mut(&seq)
+            {
+                entry.received_out_of_order = true;
+                furthest = furthest.max(distance);
+            }
+        }
+        let now = self.clock.now();
+        for (&seq, entry) in &mut self.retransmit_map {
+            if seq.wrapping_sub(ack.0) < furthest && !entry.received_out_of_order && entry.retry_count == 0 {
+                entry.timeout_deadline = now;
+            }
+        }
+        if furthest > 0 && self.status != LinkStatus::Recovery {
+            log::debug!(target: self.logger, "iAP2 EAK recovery: cumulative ACK {}, {} outstanding", ack.0, self.retransmit_map.len());
+        }
+        self.refresh_data_status();
     }
 
     fn retransmit_one(&mut self, seq: u8) -> Option<PacketOrDetect> {
@@ -418,8 +433,16 @@ impl LinkLayer {
 
         let entry = self.retransmit_map.get_mut(&seq)?;
 
-        if entry.retry_count >= lsp.max_retransmissions {
-            debug!("Packet {:?} exceeded max retransmissions, closing", seq);
+        if entry.retry_count >= lsp.max_retransmissions && !(self.keep_active_usb && entry.packet.header.control.is_ack()) {
+            let csm = entry
+                .packet
+                .payload
+                .as_deref()
+                .and_then(|p| (p.starts_with(b"@@") && p.len() >= 6).then(|| u16::from_be_bytes([p[4], p[5]])));
+            log::warn!(target: self.logger,
+                "iAP2 retry limit: seq={seq} ack={:?} session={} csm={csm:04x?} attempts={} age_ms={} timeout_ms={}",
+                self.peer_ack, entry.packet.header.session_id, entry.retry_count,
+                now.saturating_duration_since(entry.sent_at).as_millis(), lsp.retransmission_timeout);
             // TODO: iPhone would send a RST here instead
             self.enter_error_state(LinkError::RetransmissionsExceeded);
             return None;
@@ -438,7 +461,7 @@ impl LinkLayer {
         );
 
         let packet = entry.packet.clone();
-        entry.retry_count += 1;
+        entry.retry_count = entry.retry_count.saturating_add(1);
         entry.timeout_deadline = now + Duration::from_millis(lsp.retransmission_timeout.into());
         Some(packet.into())
     }
@@ -572,13 +595,12 @@ impl LinkLayer {
         }
 
         // 3) EAK
-        if !self.pending_ack.out_of_order_ids.is_empty() {
-            // TODO - send EAK
-            self.pending_ack.out_of_order_ids.clear();
-            // let missing = self.peer_seq + ModSeq(1);
-            // let ack_packet = Packet::new_eak(self.own_seq, self.peer_seq, LSPPayload::SESSION_ID_CONTROL, vec![missing.0]);
-            // debug!("Sending EAK: ACK={} PSNs={:?}", ack_packet.header.ack, ack_packet.payload);
-            // return None;
+        if self.pending_ack.report_out_of_order && !self.out_of_order.is_empty() {
+            let ack = self.peer_seq?;
+            let mut buffered: Vec<_> = self.out_of_order.keys().copied().collect();
+            buffered.sort_unstable_by_key(|seq| seq.wrapping_sub(ack.0));
+            self.pending_ack.reset();
+            return Some(Packet::new_eak(self.own_seq - 1, ack, LSPPayload::SESSION_ID_CONTROL, buffered).into());
         }
 
         // 4) Pending retransmission, including EAK-triggered ones (closest to deadline)
@@ -953,10 +975,12 @@ impl LinkLayer {
             );
 
             self.peer_ack.replace(ack_seq);
-            if self.eak.is_active() {
-                self.eak.clear();
-            }
             self.retransmit_map.retain(|&seq, _| ModSeq(seq) > ack_seq);
+            // If a partial ACK leaves an already reported packet at the new
+            // left edge, let its timer probe for a lost cumulative ACK.
+            if let Some(first) = self.retransmit_map.get_mut(&(ack_seq + 1).0) {
+                first.received_out_of_order = false;
+            }
             self.refresh_data_status();
         }
 
@@ -968,36 +992,13 @@ impl LinkLayer {
             return;
         }
 
-        if ctl.is_eak()
-            && let Some(payload) = EAKPayload::from_packet(&packet)
-            && let Some(peer_ack) = self.peer_ack
-        {
-            let mut psns = Vec::new();
-            let delta = self.own_seq - peer_ack;
-
-            let cur = peer_ack + ModSeq(1);
-            // while cur < self.own_seq {
-            //     psns.push(cur.0);
-            //     cur = cur + ModSeq(1);
-            // }
-
-            // for eak in &payload.psns {
-            //     if psns.contains(eak) {
-            //         psns.retain(|x| x != eak);
-            //     }
-            // }
-
-            psns.push(cur.0);
-
-            debug!(
-                "Received EAK: ACK={} missing={:?} delta={} retransmits={:?}",
-                packet.header.ack, payload.psns, delta, psns
-            );
-
-            self.eak.begin_recovery(&payload.psns);
-            self.refresh_data_status();
-
-            // Recovery-mode retransmission is scheduled through reconcile().
+        if ctl.is_eak() {
+            if self.peer_ack == Some(ack_seq)
+                && let Some(payload) = EAKPayload::from_packet(&packet)
+            {
+                self.receive_eak(ack_seq, &payload.psns);
+            }
+            return;
         }
 
         let Some(peer_seq) = self.peer_seq else {
@@ -1016,6 +1017,7 @@ impl LinkLayer {
                 self.peer_seq = Some(packet.header.seq);
 
                 // Drain packets buffered up to this point ("future packets")
+                let had_gap = !self.out_of_order.is_empty();
                 let mut next_seq = packet.header.seq + 1;
 
                 while let Some(next_packet) = self.out_of_order.remove(&next_seq.0) {
@@ -1024,12 +1026,18 @@ impl LinkLayer {
                     self.peer_seq = Some(next_seq);
                     next_seq = next_seq + 1;
                 }
+                if had_gap {
+                    self.pending_ack.force = true;
+                    self.pending_ack.report_out_of_order = !self.out_of_order.is_empty();
+                }
             }
             Some(Ordering::Greater) => {
-                debug!(target: self.logger, "Buffered out-of-order packet seq={} vs peer_seq+1={}. TODO: send EAK", packet.header.seq, peer_seq+1);
-                self.out_of_order
-                    .insert(packet.header.seq.0, packet.clone());
-                self.pending_ack.add_out_of_order_seq(packet.header.seq.0);
+                if (packet.header.seq - peer_seq).0 <= self.local_lsp.max_outgoing {
+                    self.out_of_order
+                        .entry(packet.header.seq.0)
+                        .or_insert(packet);
+                    self.pending_ack.report_out_of_order = true;
+                }
             }
             Some(Ordering::Less) => {
                 debug!(target: self.logger, "Scheduling ACK for duplicate seq={}", packet.header.seq);
@@ -1061,11 +1069,7 @@ impl LinkLayer {
             return ret;
         }
 
-        let nearest_retransmit = self
-            .retransmit_map
-            .values()
-            .map(|entry| entry.timeout_deadline)
-            .min();
+        let nearest_retransmit = self.next_retry().map(|(_, deadline)| deadline);
         let nearest_deadline = [nearest_retransmit, self.pending_ack.deadline]
             .into_iter()
             .flatten()

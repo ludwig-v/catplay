@@ -7,7 +7,7 @@ use catplay_tracing::logger::setup_test_logger;
 use catplay_util::ModSeq;
 use log::debug;
 
-use crate::{LSPPayload, LinkError, LinkEvent, LinkStatus, Packet, PacketOrDetect};
+use crate::{LinkError, LinkEvent, LinkStatus, PacketOrDetect};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -247,90 +247,51 @@ fn test_server_retransmit_timeout() {
 }
 
 #[test]
-fn test_eak_enters_recovery_and_ack_exits() {
-    let mut test = ClientsDuplexTest::new();
-    test.sync();
+fn reordered_data_is_delivered_once_and_restores_the_send_window() {
+    for base in [33u8, 254] {
+        let mut test = ClientsDuplexTest::new();
+        test.sync();
+        test.client.own_seq = ModSeq(base.wrapping_add(1));
+        test.client.peer_ack = Some(ModSeq(base));
+        test.server.peer_seq = Some(ModSeq(base));
+        for byte in 1..=4 {
+            test.client.csm().enqueue_tx(vec![byte]);
+        }
+        let mut packets = Vec::new();
+        for _ in 0..4 {
+            packets.push(test.client.next_transmit().unwrap());
+        }
+        // Normal delivery with the second and fourth packets arriving first.
+        test.server.read(packets[1].clone());
+        test.server.read(packets[3].clone());
+        let report = test.server.next_transmit().unwrap();
+        let PacketOrDetect::Packet(ref eak) = report else {
+            panic!("expected EAK")
+        };
+        assert!(eak.header.control.is_eak());
+        assert_eq!(eak.header.ack, ModSeq(base));
+        assert_eq!(eak.payload.as_deref(), Some(&[base.wrapping_add(2), base.wrapping_add(4)][..]));
+        test.client.read(report.clone());
+        assert_eq!(test.client.status(), &LinkStatus::Recovery);
 
-    test.client.csm().enqueue_tx(vec![1, 2, 3, 4]);
-    test.client.reconcile(usize::MAX);
-
-    assert_eq!(test.client.status(), &LinkStatus::Writable);
-    assert_eq!(test.client.retransmit_map.len(), 1);
-
-    let missing_seq = *test.client.retransmit_map.keys().next().unwrap();
-    let eak = Packet::new_eak(
-        test.server.own_seq,
-        test.server
-            .peer_seq
-            .expect("server peer_seq should be known after negotiation"),
-        LSPPayload::SESSION_ID_CONTROL,
-        vec![missing_seq],
-    );
-    test.client.read(eak.into());
-
-    assert_eq!(test.client.status(), &LinkStatus::Recovery);
-    assert!(test.client.eak.is_active());
-
-    let ack = Packet::new_ack(
-        test.server.own_seq,
-        test.client.own_seq - ModSeq(1),
-        LSPPayload::SESSION_ID_CONTROL,
-        None,
-    );
-    test.client.read(ack.into());
-
-    assert_eq!(test.client.status(), &LinkStatus::Writable);
-    assert!(!test.client.eak.is_active());
-    assert!(test.client.retransmit_map.is_empty());
-}
-
-#[test]
-fn test_next_transmit_retransmits_missing_packet_in_recovery() {
-    let mut test = ClientsDuplexTest::new();
-    test.sync();
-
-    test.client.csm().enqueue_tx(vec![1, 2, 3, 4]);
-    test.client.reconcile(usize::MAX);
-
-    let missing_seq = *test.client.retransmit_map.keys().next().unwrap();
-    test.client_queue.lock().unwrap().clear();
-
-    let eak = Packet::new_eak(
-        test.server.own_seq,
-        test.server
-            .peer_seq
-            .expect("server peer_seq should be known after negotiation"),
-        LSPPayload::SESSION_ID_CONTROL,
-        vec![missing_seq],
-    );
-    test.client.read(eak.into());
-
-    let queued = test.client_queue.lock().unwrap();
-    assert_eq!(
-        queued
-            .iter()
-            .filter(|ev| matches!(ev, LinkEvent::Write(_)))
-            .count(),
-        0
-    );
-    drop(queued);
-
-    assert_eq!(test.client.status(), &LinkStatus::Recovery);
-    let retransmit = match test.client.next_transmit() {
-        Some(PacketOrDetect::Packet(packet)) => packet,
-        _ => panic!("expected queued retransmission"),
-    };
-
-    assert_eq!(retransmit.header.seq.0, missing_seq);
-    assert_eq!(
-        test.client_queue
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|ev| matches!(ev, LinkEvent::Write(_)))
-            .count(),
-        0
-    );
+        for delta in [1u8, 3] {
+            let retry = test.client.next_transmit().unwrap();
+            let PacketOrDetect::Packet(ref packet) = retry else {
+                panic!("expected data")
+            };
+            assert_eq!(packet.header.seq.0, base.wrapping_add(delta));
+            test.server.read(retry);
+        }
+        test.client.read(report);
+        assert!(test.client.next_transmit().is_none());
+        test.sync();
+        assert_eq!(test.client.status(), &LinkStatus::Writable);
+        assert!(test.client.retransmit_map.is_empty());
+        assert_eq!(
+            test.server_recv.into_iter().collect::<Vec<_>>(),
+            vec![vec![1], vec![2], vec![3], vec![4]]
+        );
+    }
 }
 
 #[test]
@@ -366,3 +327,26 @@ fn test_next_transmit_retransmits_timed_out_packet() {
 // TODO more test scenarios:
 // - SYN retransmit
 // - packet retransmit
+
+#[test]
+fn active_usb_accepts_late_ack_after_retry_counter_saturates() {
+    let mut test = ClientsDuplexTest::new();
+    test.sync();
+    let link = &mut test.server;
+    link.set_carplay_usb_active(true);
+    link.local_lsp.max_retransmissions = 2;
+    link.csm().enqueue_tx(vec![0x40, 0x40, 0, 6, 0x52, 1]);
+    let first = link.next_transmit().unwrap();
+    for _ in 0..260 {
+        test.clock.advance(Duration::from_secs(4));
+        assert_eq!(link.next_transmit().unwrap(), first);
+        assert!(link.next_transmit().is_none());
+    }
+    let PacketOrDetect::Packet(packet) = first else { panic!("expected USB data") };
+    link.read(crate::Packet::new_ack(link.peer_seq.unwrap(), packet.header.seq, 0, None).into());
+    assert!(link.retransmit_map.is_empty());
+    assert_eq!(link.status(), &LinkStatus::Writable);
+    link.csm().enqueue_tx(vec![1]);
+    let Some(PacketOrDetect::Packet(next)) = link.next_transmit() else { panic!("expected next packet") };
+    assert_eq!(next.header.seq, packet.header.seq + 1);
+}

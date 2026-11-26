@@ -286,6 +286,9 @@ impl Reconcilable for CarPlayPhoneGadget {
 
         // Consume sysfs notifications before resolving the link. A link change
         // racing this lookup will then leave another notification to wake us.
+        if let Some(pipe) = &mut self.accessory_iap2 {
+            pipe.client_mut().set_carplay_usb_active(matches!(status, CarPlayPhoneGadgetStatus::CarPlaySession { .. }));
+        }
         reconcile_iap2_pipe(&mut self.accessory_iap2, || {
             let path = PhoneGadgetDriver::get_iap2_path(&self.iphone_instance)?;
             let fd = IAP2Fd::open(&path)?;
