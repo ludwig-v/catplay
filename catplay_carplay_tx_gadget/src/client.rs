@@ -10,7 +10,7 @@ use catplay_carplay::{
         AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterBootstrapResult, AirPlayTransmitterProxy,
         AirPlayTransmitterProxyRef, AirPlayTransmitterSessionError, TeardownGuard,
     },
-    common::AirPlayBonjourEntry,
+    common::{AirPlayBonjourEntry, AirPlayFeature},
     ctrl::CarPlayCtrlServer,
     msg::ControllerFeature,
 };
@@ -104,6 +104,9 @@ impl CarPlayUsbClientGadget {
             // Features that can be proxied to an iPhone (only enabled towards the iPhone if also enabled by the car).
             controller_features: vec![ControllerFeature::AltScreen, ControllerFeature::ViewAreas],
             remote_homekit_id: invite.data.pi,
+            // Use the verified context when the receiver advertises pairing and encryption.
+            pair_before_setup: invite.data.pi.is_some()
+                && invite.data.features.contains(AirPlayFeature::HK_PAIRING_AND_ENCRYPT),
         };
 
         self.pending_connect

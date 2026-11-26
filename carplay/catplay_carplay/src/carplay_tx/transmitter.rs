@@ -224,6 +224,7 @@ impl AirPlayTransmitterBootstrapSession {
             bootstrap.remote_homekit_id,
             result_tx,
             bootstrap.controller_features,
+            bootstrap.pair_before_setup,
         ));
         let helper = TcpHelper::connect_timeout(bootstrap.peer_ip, Self::TCP_CONN_TIMEOUT_RTSP, session)
             // Failed to initialize FDs
@@ -247,6 +248,7 @@ impl AirPlayTransmitterBootstrapSession {
         remote_uuid: Option<Uuid>,
         result_tx: BootstrapResultSender,
         controller_features: Vec<ControllerFeature>,
+        pair_before_setup: bool,
     ) -> Self {
         let _features = [
             ControllerFeature::UiContext,
@@ -283,7 +285,7 @@ impl AirPlayTransmitterBootstrapSession {
 
             // Mercedes advertises HK_PAIRING_AND_ENCRYPT, but stores identity in RAM and it's lost when you exit the car.
             // Try to bypass /pair-setup when possible for faster connection.
-            wants_pair_setup: false,
+            wants_pair_setup: pair_before_setup,
 
             wants_auth_setup: true,
 
@@ -539,13 +541,15 @@ impl EventSink<RtspTransmitterEvent, ()> for AirPlayTransmitterBootstrapSession 
             RtspTransmitterEvent::SetBindIp(ip) => self.bind_ip = ip,
             RtspTransmitterEvent::SetPeerIp(ip) => self.peer_ip = ip,
             RtspTransmitterEvent::Connected => {
-                debug!("Connected - starting pairing flow");
-                self.start_setup_task();
-                // self.start_auth_setup_task();
-                // self.start_pair_task();
+                if self.wants_pair_setup {
+                    info!("Cluster USB: pairing before initial SETUP");
+                    self.start_pair_task();
+                } else {
+                    self.start_setup_task();
+                }
             }
             RtspTransmitterEvent::Encrypted { shared_secret } => {
-                debug!("Paired - starting SETUP/info flow");
+                info!("USB pairing verified; starting encrypted SETUP");
                 self.shared_secret.replace(shared_secret);
                 self.start_setup_task();
             }
