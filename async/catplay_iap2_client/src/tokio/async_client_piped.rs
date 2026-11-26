@@ -1,6 +1,6 @@
 use bytes::BytesMut;
 use catplay_iap2_link::PacketFrame;
-use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, EventToken, event_select, sleeper};
+use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, EventToken, oneshot};
 use log::{debug, trace};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split},
@@ -28,6 +28,7 @@ pub struct AsyncClientStream<S: AsyncRead + AsyncWrite + Send> {
     rx_frame: Option<PacketFrame<Vec<u8>>>,
     rx_buf: BytesMut,
     tx_buf: BytesMut,
+    tx_permit: Option<oneshot::Sender<()>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
@@ -42,6 +43,7 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
             rx_frame: None,
             rx_buf: BytesMut::with_capacity(Self::PIPE_BUFFER),
             tx_buf: BytesMut::new(),
+            tx_permit: None,
             error: None,
             client,
             client_tx,
@@ -50,11 +52,12 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
 
     async fn reconcile(&mut self) -> CsmSessionResult<()> {
         if self.tx_buf.is_empty()
-            && let Some(frame) = self.client_tx.take()
+            && let Some((frame, permit)) = self.client_tx.take_with_permit()
         {
             debug!("Received TX frame sized {} / total buf {}", frame.frame.len(), self.tx_buf.len());
             trace!("... frame that was written is {frame:?}");
             self.tx_buf.extend_from_slice(frame.frame.as_ref());
+            self.tx_permit = Some(permit);
         }
 
         Ok(())
@@ -66,6 +69,7 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
         rx_frame: &mut Option<PacketFrame<Vec<u8>>>,
         rx_buf: &mut BytesMut,
         tx_buf: &mut BytesMut,
+        tx_permit: &mut Option<oneshot::Sender<()>>,
         error: &mut Option<CsmSessionError>,
     ) -> Option<EventToken> {
         select! {
@@ -82,8 +86,14 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
                 }
             },
             v = write_half.write_buf(tx_buf), if !tx_buf.is_empty() => match v {
+                Ok(0) => {
+                    error.replace(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+                }
                 Ok(n) => {
                     debug!("Wrote {n} bytes");
+                    if tx_buf.is_empty() && let Some(permit) = tx_permit.take() {
+                        let _ = permit.send(());
+                    }
                 }
                 Err(err) => {
                     error.replace(err.into());
@@ -101,21 +111,12 @@ impl<S: AsyncRead + AsyncWrite + Send> AsyncClientStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Send> EventSleeper for AsyncClientStream<S> {
     async fn sleep(&mut self) -> Option<EventToken> {
-        let token = {
-            let mut client = &mut self.client;
-            let mut client_tx = &mut self.client_tx;
-            let read_half = &mut self.read_half;
-            let write_half = &mut self.write_half;
-            let rx_frame = &mut self.rx_frame;
-            let rx_buf = &mut self.rx_buf;
-            let tx_buf = &mut self.tx_buf;
-            let error = &mut self.error;
-
-            event_select!(
-                client,
-                client_tx,
-                sleeper(Self::sleep_io(read_half, write_half, rx_frame, rx_buf, tx_buf, error))
-            )
+        // Keep USB reads and writes eligible even when the link has a burst of events.
+        let token = select! {
+            Some(t) = self.client.sleep() => Some(t),
+            Some(t) = self.client_tx.sleep() => Some(t),
+            t = Self::sleep_io(&mut self.read_half, &mut self.write_half, &mut self.rx_frame,
+                &mut self.rx_buf, &mut self.tx_buf, &mut self.tx_permit, &mut self.error) => t,
         };
 
         if let Some(frame) = self.rx_frame.take() {

@@ -62,6 +62,8 @@ pub struct AsyncClient {
     /// no further iAP2 packets will be generated for the drain.
     #[sleep]
     pending_tx: Option<oneshot::PeekReceiver<()>>,
+    // The link has emitted a Write event which has not reached the drain yet.
+    write_queued: bool,
 }
 
 pub struct AsyncHandle {
@@ -225,7 +227,11 @@ impl AsyncClientDrain {
     }
 
     pub fn take(&mut self) -> Option<PacketFrame<Vec<u8>>> {
-        self.receiver.take().map(|(packet, _os)| packet)
+        self.take_with_permit().map(|(packet, _permit)| packet)
+    }
+
+    pub(super) fn take_with_permit(&mut self) -> Option<(PacketFrame<Vec<u8>>, oneshot::Sender<()>)> {
+        self.receiver.take()
     }
 }
 
@@ -277,6 +283,7 @@ impl AsyncClient {
                 deadline: None,
                 link_events_rx,
                 pending_tx: None,
+                write_queued: false,
                 files: Default::default(),
             },
             AsyncClientDrain::new(tx.1),
@@ -477,6 +484,7 @@ impl AsyncClient {
                     self.session.respond(pkt, self.handle.clone()).await?;
                 }
                 LinkEvent::Write(packet) => {
+                    self.write_queued = false;
                     #[cfg(debug_assertions)]
                     trace!("Forwarding packet from link handler: -> {packet:?}");
 
@@ -533,10 +541,11 @@ impl AsyncClient {
             }
         }
 
-        let allows_tx = self.is_tx_allowed();
+        let allows_tx = !self.write_queued && self.is_tx_allowed();
 
         let mut link = self.link.lock().unwrap();
         let may_have_more = link.reconcile(usize::from(allows_tx));
+        self.write_queued |= allows_tx && may_have_more;
 
         // If the session is in final state, return that as an error here.
         if let CsmSessionStatus::Error(err) = self.status.lock().unwrap().clone() {
@@ -544,7 +553,7 @@ impl AsyncClient {
         }
 
         // Don't schedule wake up for retransmissions if we can't transmit, to prevent infinite CPU spin
-        self.deadline = link.sleep().filter(|_| allows_tx);
+        self.deadline = link.sleep().filter(|_| allows_tx && !self.write_queued);
         Ok(produced_events || (allows_tx && may_have_more))
     }
 }
@@ -553,5 +562,105 @@ impl Drop for AsyncClient {
     fn drop(&mut self) {
         debug!("AsyncClient was dropped!");
         self.handle.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CsmSessionCallbacks, tokio::AsyncClientStream};
+    use catplay_csm::msg::RouteGuidanceManeuverInformation;
+    use catplay_util::{EventReconciler, EventSleeper};
+    use futures::{FutureExt, StreamExt};
+    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
+
+    async fn drive(mut stream: AsyncClientStream<DuplexStream>) {
+        loop {
+            EventReconciler::reconcile(&mut stream).await.unwrap();
+            stream.sleep().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciling_before_drain_delivery_queues_only_one_write() {
+        let (mut client, _drain) = AsyncClient::new(true, CsmRemote::usb_gadget(), Box::new(CsmSessionCallbacks::noop()));
+        client.downgrade().unwrap();
+        for _ in 0..12 {
+            client.link.lock().unwrap().lingo().enqueue_tx(vec![0, 2]);
+        }
+        for _ in 0..12 {
+            client.reconcile().await.unwrap();
+        }
+        let mut writes = 0;
+        while let Some(Some(event)) = client.link_events_rx.next().now_or_never() {
+            if matches!(event, LinkEvent::Write(_)) {
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 1);
+    }
+
+    #[tokio::test]
+    async fn stream_releases_the_send_permit_only_after_the_last_byte() {
+        let (transport, mut peer) = duplex(1);
+        let (client, _drain) = AsyncClient::new(true, CsmRemote::usb_gadget(), Box::new(CsmSessionCallbacks::noop()));
+        let (tx, rx) = mpsc::unbounded();
+        let (permit, mut done) = oneshot::channel();
+        let frame = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+        tx.unbounded_send((PacketFrame::new(None, frame.clone()), permit)).unwrap();
+        let stream = AsyncClientStream::new(client, AsyncClientDrain::new(rx), transport);
+        tokio::select! {
+            _ = drive(stream) => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("stalled partial write"),
+            _ = async {
+                assert_eq!(peer.read_u8().await.unwrap(), frame[0]);
+                assert!((&mut done).now_or_never().is_none(), "frame still has unwritten bytes");
+                let mut rest = [0; 8];
+                peer.read_exact(&mut rest).await.unwrap();
+                assert_eq!(&rest, &frame[1..]);
+                done.await.unwrap();
+            } => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn guidance_burst_reaches_the_peer_in_order_through_partial_writes() {
+        const COUNT: u16 = 96;
+        let (a, b) = duplex(7);
+        let sender = CsmSessionCallbacks::new(
+            |handle| async move {
+                for index in 0..COUNT {
+                    handle.send(&RouteGuidanceManeuverInformation {
+                        route_guidance_display_component_id: 2,
+                        index,
+                        maneuver_description: Some(format!("Maneuver {index}").into()),
+                        ..Default::default()
+                    })?;
+                }
+                Ok(())
+            },
+            |_, _| async { Ok(()) },
+        );
+        let (tx, mut received) = futures::channel::mpsc::unbounded();
+        let receiver = CsmSessionCallbacks::new(|_| async { Ok(()) }, move |packet, _| {
+            let tx = tx.clone();
+            async move {
+                let maneuver = packet.cast::<RouteGuidanceManeuverInformation>().unwrap();
+                tx.unbounded_send((maneuver.index, maneuver.route_guidance_display_component_id)).unwrap();
+                Ok(())
+            }
+        });
+        let (server, server_tx) = AsyncClient::new(true, CsmRemote::usb_gadget(), Box::new(sender));
+        let (client, client_tx) = AsyncClient::new(false, CsmRemote::usb_host(), Box::new(receiver));
+        tokio::select! {
+            _ = drive(AsyncClientStream::new(server, server_tx, a)) => unreachable!(),
+            _ = drive(AsyncClientStream::new(client, client_tx, b)) => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("stalled guidance burst"),
+            _ = async {
+                for expected in 0..COUNT {
+                    assert_eq!(received.next().await, Some((expected, 2)));
+                }
+            } => {}
+        }
     }
 }
