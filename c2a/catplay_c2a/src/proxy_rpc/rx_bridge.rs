@@ -115,7 +115,17 @@ impl AirPlayReceiverSink for CarPlayRxSession {
 
     async fn open_iap2(&mut self) -> Option<CsmSessionBox> {
         let phone_events = self.phone_events.clone()?;
+        let (reply, profile) = catplay_util::oneshot::channel();
+        let route_guidance = if phone_events
+            .unbounded_send(CarPlayServerSessionEventTx::RequestGuidanceProfile(reply))
+            .is_ok()
+        {
+            profile.await.unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let identity = CarPlaySessionIdentity {
+            route_guidance,
             display_name: "CatPlay".into(),
             wants_now_playing: true,
             over_wireless_carplay: true,

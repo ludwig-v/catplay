@@ -2,7 +2,9 @@
 //! unit (over USB). The relays here are I/O-free; the task in this module feeds them events and
 //! sends what they return.
 
-use catplay_carplay_rx_gadget::CarPlayServerSessionEventTx;
+mod guidance;
+use guidance::GuidanceBridge;
+use catplay_carplay_rx_gadget::{CarPlayServerSessionEventTx, RouteGuidanceProfile};
 use catplay_carplay_tx_gadget::carplay_client_session::{CarPlayClientSessionEventTx, now_playing_cleared};
 use catplay_csm::{
     files::FileTransferSetupMetaType,
@@ -11,7 +13,7 @@ use catplay_csm::{
 use catplay_iap2_client::CsmClientHandleRef;
 use catplay_util::{AbortOnDropHandle, mpsc, spawn};
 use futures::{StreamExt, select};
-use log::{debug, info, warn};
+use log::{info, warn};
 
 /// Owns the bridge task; sessions get senders to publish into it.
 pub struct Iap2Bridge {
@@ -48,23 +50,35 @@ async fn run(
 ) {
     let mut now_playing = NowPlayingRelay::default();
     let mut artwork = ArtworkRelay::default();
+    let mut guidance = GuidanceBridge::default();
+    // A firmware recipe can set the default at build time. A service override wins for bench comparisons.
+    let runtime_guidance = std::env::var("CATPLAY_IAP2_ROUTE_GUIDANCE").ok();
+    let suppress_guidance = runtime_guidance
+        .as_deref()
+        .or(option_env!("CATPLAY_IAP2_ROUTE_GUIDANCE"))
+        == Some("0");
+    if suppress_guidance {
+        info!("iAP2 bridge: route guidance relay disabled");
+    }
     let mut head_unit_handle: Option<CsmClientHandleRef> = None;
-    // The iPhone repeats NowPlaying several times a second; only title changes are logged at info
-    let mut logged_title: Option<String> = None;
 
     loop {
         select! {
             ev = phone.next() => match ev {
+                Some(CarPlayServerSessionEventTx::RequestGuidanceProfile(reply)) => { let _ = reply.send(guidance.profile.clone()); }
+                Some(CarPlayServerSessionEventTx::GuidanceReady(handle, profile)) => guidance.phone_ready(handle, profile),
+                Some(CarPlayServerSessionEventTx::GuidanceClosed(handle)) => guidance.phone_closed(&handle),
+                Some(CarPlayServerSessionEventTx::GuidanceUpdate(handle, packet)) => {
+                    guidance.update(&handle, packet, head_unit_handle.as_ref());
+                }
                 Some(CarPlayServerSessionEventTx::NowPlayingMerged(np)) => {
                     let out = now_playing.phone_now_playing(np);
-                    forward(&mut head_unit_handle, out, &mut logged_title);
+                    forward(&mut head_unit_handle, out);
                 }
-                Some(CarPlayServerSessionEventTx::SessionStarted(_)) => info!("iAP2 bridge: iPhone session started"),
                 Some(CarPlayServerSessionEventTx::SessionEnded) => {
-                    info!("iAP2 bridge: iPhone session ended");
                     artwork.replace(Vec::new());
                     let out = now_playing.phone_ended();
-                    forward(&mut head_unit_handle, out, &mut logged_title);
+                    forward(&mut head_unit_handle, out);
                 }
                 Some(CarPlayServerSessionEventTx::CoverArt(data)) => artwork.replace(data),
                 Some(CarPlayServerSessionEventTx::CoverArtInvalidated | CarPlayServerSessionEventTx::CoverArtFailure) => artwork.invalidate(),
@@ -72,7 +86,15 @@ async fn run(
                 None => break,
             },
             ev = head_unit.next() => match ev {
+                Some(CarPlayClientSessionEventTx::GuidanceIdentity(id)) => {
+                    let mut profile = RouteGuidanceProfile::from_head_unit(&id);
+                    profile.suppress_updates = suppress_guidance;
+                    guidance.replace_profile(profile);
+                }
+                Some(CarPlayClientSessionEventTx::GuidanceStart(request)) => guidance.start(request),
+                Some(CarPlayClientSessionEventTx::GuidanceStop(request)) => guidance.stop(&request.route_guidance_display_component_id),
                 Some(CarPlayClientSessionEventTx::SessionStarted(handle)) => {
+                    guidance.replace_profile(Default::default());
                     info!("iAP2 bridge: head unit session started");
                     head_unit_handle = Some(handle);
                     artwork.sent_image = false;
@@ -81,20 +103,18 @@ async fn run(
                     now_playing.head_unit_started();
                 }
                 Some(CarPlayClientSessionEventTx::NowPlayingRequested { artwork: requested }) => {
-                    info!("iAP2 bridge: head unit subscribed to NowPlaying");
                     artwork.subscribe(requested);
-                    logged_title = None;
                     let out = now_playing.head_unit_requested();
-                    forward(&mut head_unit_handle, out, &mut logged_title);
+                    forward(&mut head_unit_handle, out);
                 }
                 Some(CarPlayClientSessionEventTx::NowPlayingStopped) => {
-                    info!("iAP2 bridge: head unit unsubscribed from NowPlaying");
                     artwork.subscribe(false);
                     now_playing.head_unit_stopped();
                 }
                 Some(CarPlayClientSessionEventTx::SessionEnded) => {
                     info!("iAP2 bridge: head unit session ended");
                     head_unit_handle = None;
+                    guidance.replace_profile(Default::default());
                     artwork.in_flight = None;
                     artwork.subscribe(false);
                     now_playing.head_unit_ended();
@@ -129,9 +149,7 @@ impl ArtworkRelay {
             return;
         }
         self.in_flight = None;
-        if success {
-            info!("iAP2 bridge: head unit acknowledged artwork transfer {id}");
-        } else {
+        if !success {
             warn!("iAP2 bridge: head unit rejected artwork transfer {id}");
         }
     }
@@ -178,36 +196,22 @@ impl ArtworkRelay {
         }
         if let Some(old) = self.in_flight.take() {
             handle.cancel_active_file(old);
-            info!("iAP2 bridge: superseded artwork transfer {old} with {id}");
         }
         self.sent_image = !data.is_empty();
         handle.send_file(id, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], data.clone());
         self.in_flight = Some(id);
         self.pending = false;
-        info!("iAP2 bridge: queued {} artwork bytes to head unit, transfer {id}", data.len());
     }
 }
 
 /// Sends to the head unit. A closed handle is dropped; this never fails either session.
-fn forward(handle: &mut Option<CsmClientHandleRef>, np: Option<NowPlayingUpdate>, logged_title: &mut Option<String>) {
+fn forward(handle: &mut Option<CsmClientHandleRef>, np: Option<NowPlayingUpdate>) {
     let (Some(h), Some(np)) = (handle.as_ref(), np) else {
         return;
     };
-    let title = np
-        .media_item_attributes
-        .as_ref()
-        .and_then(|m| m.media_item_title.clone())
-        .unwrap_or_default();
-    match h.send(&np) {
-        Ok(()) if logged_title.as_ref() == Some(&title) => debug!("iAP2 bridge: NowPlaying to head unit: {title:?}"),
-        Ok(()) => {
-            info!("iAP2 bridge: NowPlaying to head unit: {title:?}");
-            *logged_title = Some(title);
-        }
-        Err(err) => {
-            warn!("iAP2 bridge: head unit unreachable, dropping its handle: {err}");
-            handle.take();
-        }
+    if let Err(err) = h.send(&np) {
+        warn!("iAP2 bridge: head unit unreachable, dropping its handle: {err}");
+        handle.take();
     }
 }
 

@@ -1,4 +1,3 @@
-use std::time::Instant;
 
 use async_trait::async_trait;
 use catplay_csm::{
@@ -15,11 +14,15 @@ use catplay_lingo::{
 use catplay_mfi::{MfiVersion, detect_mfi_version};
 use catplay_util::mpsc;
 use log::{debug, warn};
+use std::time::Instant;
 
 /// What the head-unit side tells the rest of the dongle.
 pub enum CarPlayClientSessionEventTx {
     /// The head unit's iAP2 session is up; the handle can be used to send to the head unit.
     SessionStarted(CsmClientHandleRef),
+    GuidanceIdentity(Box<IdentificationInformation>),
+    GuidanceStart(StartRouteGuidanceUpdates),
+    GuidanceStop(StopRouteGuidanceUpdates),
     /// The head unit asked for NowPlaying updates.
     NowPlayingRequested {
         artwork: bool,
@@ -102,17 +105,14 @@ impl CarPlayClientSession {
     }
 
     pub fn send(&mut self, packet: &dyn AsCsmPacket, handle: &CsmClientHandleRef) -> CsmSessionResult<()> {
-        warn!(
-            "<- Outgoing packet @ {:?}: {:?}",
-            Instant::now() - self.start.unwrap(),
-            packet.as_csm()
-        );
+        let start = self.start.get_or_insert_with(Instant::now);
+        warn!("<- Outgoing packet @ {:?}: {:?}", start.elapsed(), packet.as_csm());
 
         handle.send(packet)
     }
 
     fn send_legacy(handle: &CsmClientHandleRef, outgoing: Outgoing) -> CsmSessionResult<()> {
-        warn!("iAP1 TX: {:?} transaction={:?}", outgoing.message, outgoing.transaction);
+        log::warn!("iAP1 TX: {:?} transaction={:?}", outgoing.message, outgoing.transaction);
         handle.send_lingo(outgoing)
     }
 
@@ -216,7 +216,7 @@ impl CarPlayClientSession {
             });
             Self::send_legacy(handle, Outgoing::new(message, intent))
         };
-        warn!("iAP1 RX: {message:?} transaction_id={transaction_id:?}");
+        log::warn!("iAP1 RX: {message:?} transaction_id={transaction_id:?}");
 
         if message.cast::<general::StartIDPS>().is_some() {
             reply(
@@ -738,9 +738,7 @@ impl CsmSession for CarPlayClientSession {
     }
 
     async fn start(&mut self, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-        if self.start.is_none() {
-            self.start.replace(Instant::now());
-        }
+        self.start.get_or_insert_with(Instant::now);
 
         if !_handle.is_downgrade() {
             self.send(&StartIdentification::default(), &_handle)?;
@@ -750,13 +748,14 @@ impl CsmSession for CarPlayClientSession {
     }
 
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-        if self.start.is_none() {
-            self.start.replace(Instant::now());
-        }
-        warn!("-> Incoming packet @ {:?}: {:?}", Instant::now() - self.start.unwrap(), packet);
+        let start = self.start.get_or_insert_with(Instant::now);
+        warn!("-> Incoming packet @ {:?}: {:?}", start.elapsed(), packet);
 
         if let Some(_id) = IdentificationInformation::cast(&packet) {
             self.id = _id.clone();
+            if self.events.is_some() {
+                self.publish(CarPlayClientSessionEventTx::GuidanceIdentity(Box::new(_id.clone())));
+            }
             let supports_modern_carplay =
                 IdentificationInformation::unpack_ids(&_id.messages_sent_by_accessory).contains(&CarPlayStartSession::PACKET_ID);
             debug!("Identification accepted! Modern CarPlay: {supports_modern_carplay}");
@@ -878,6 +877,12 @@ impl CsmSession for CarPlayClientSession {
             debug!("Got Wi-Fi details: {awci:?}");
         }
 
+        if let Some(start) = packet.cast::<StartRouteGuidanceUpdates>() {
+            self.publish(CarPlayClientSessionEventTx::GuidanceStart(start.clone()));
+        }
+        if let Some(stop) = packet.cast::<StopRouteGuidanceUpdates>() {
+            self.publish(CarPlayClientSessionEventTx::GuidanceStop(stop.clone()));
+        }
         if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
             debug!("Got now playing request??: {snpu:?}");
             if self.events.is_some() {

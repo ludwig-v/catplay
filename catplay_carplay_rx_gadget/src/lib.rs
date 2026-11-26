@@ -1,4 +1,6 @@
 mod iap2_session;
+mod route_guidance;
+pub use route_guidance::RouteGuidanceProfile;
 #[cfg(feature = "usb")]
 mod server;
 mod server_wireless;

@@ -1,14 +1,15 @@
-use std::{collections::BTreeSet, fmt, time::Instant};
+use std::{collections::BTreeMap, fmt, time::Instant};
 
 use async_trait::async_trait;
+use crate::RouteGuidanceProfile;
 use catplay_iap2_client::{CsmClientHandleRef, CsmFileTransferEvent, CsmSession, CsmSessionResult, tokio::ClientSessionHelper};
 use catplay_mfi::MfiDeficeRef;
-use catplay_util::mpsc;
+use catplay_util::{mpsc, oneshot};
 use log::{debug, info, warn};
 use macaddr::MacAddr6;
 
 use catplay_csm::{
-    decoder::{CsmFlag, CsmPacketBox, CsmPacketId},
+    decoder::{CsmFlag, CsmPacketBox, CsmPacketId, CsmUnknownPacket},
     msg::*,
 };
 
@@ -22,13 +23,15 @@ pub struct CarPlayServerSession {
     wifi: Option<AccessoryWiFiConfigurationInformation>,
 
     now_playing: Option<NowPlayingUpdate>,
-    now_playing_summary: NowPlayingSummary,
     now_playing_next_cover_art: Option<u8>,
-    incoming_artwork: BTreeSet<u8>,
+    incoming_artwork: BTreeMap<u8, Instant>,
+    now_playing_summary: NowPlayingSummary,
     early_artwork: Option<(u8, Vec<u8>)>,
-    cover_art_transfer_start: Option<Instant>,
 
     gps_sub: bool,
+    guidance_identified: bool,
+    guidance_authenticated: bool,
+    guidance_handle: Option<CsmClientHandleRef>,
 
     events_rx: mpsc::UnboundedReceiver<CarPlayServerSessionEventRx>,
     events_tx: mpsc::UnboundedSender<CarPlayServerSessionEventTx>,
@@ -66,6 +69,7 @@ pub struct CarPlaySessionIdentity {
     /// The iPhone rejects an Identify without `WirelessCarPlayTransportComponent` there, even though
     /// no Wi-Fi credentials are exchanged on this channel.
     pub over_wireless_carplay: bool,
+    pub route_guidance: RouteGuidanceProfile,
 }
 
 impl Default for CarPlaySessionIdentity {
@@ -88,6 +92,7 @@ impl Default for CarPlaySessionIdentity {
             has_gps: false,
             wants_now_playing: false,
             over_wireless_carplay: false,
+            route_guidance: RouteGuidanceProfile::default(),
         }
     }
 }
@@ -103,6 +108,12 @@ pub enum CarPlayServerSessionEventTx {
     StartLocationInformation(StartLocationInformation),
     /// iPhone no longer needs regular GPS updates.
     StopLocationInformat(StopLocationInformation),
+
+    /// Snapshot the USB display description before answering wireless identification.
+    RequestGuidanceProfile(oneshot::Sender<RouteGuidanceProfile>),
+    GuidanceReady(CsmClientHandleRef, RouteGuidanceProfile),
+    GuidanceUpdate(CsmClientHandleRef, CsmPacketBox),
+    GuidanceClosed(CsmClientHandleRef),
 
     /// Current status of NowPlaying; deltas are already automatically merged for convenience.
     NowPlayingMerged(NowPlayingUpdate),
@@ -177,14 +188,14 @@ impl CarPlayServerSession {
                 if self.gps_sub {
                     _handle.send(&packet);
                 } else {
-                    warn!("Ignoring GPRMC because GPS sub is inactive");
+                    log::warn!("Ignoring GPRMC because GPS sub is inactive");
                 }
             }
             CarPlayServerSessionEventRx::FeedGpsNmea(packet) => {
                 if self.gps_sub {
                     _handle.send(&packet);
                 } else {
-                    warn!("Ignoring NMEA because GPS sub is inactive");
+                    log::warn!("Ignoring NMEA because GPS sub is inactive");
                 }
             }
         }
@@ -212,14 +223,16 @@ impl CarPlayServerSession {
                 // A completion already in flight for the previous track must not be cached or shown.
                 self.incoming_artwork.remove(&previous);
             }
+            if let Some(artwork_file_transfer_id) = announced {
+                info!("Cover art invalidated; waiting for transfer ID {artwork_file_transfer_id}");
+            }
             self.now_playing_next_cover_art = announced;
-            self.cover_art_transfer_start = announced.map(|_| Instant::now());
             self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
         }
 
         if let Some(latest) = self.now_playing.as_mut() {
             latest.deep_merge(np);
-            debug!("Now playing: {latest:?}");
+            log::debug!("Now playing: {latest:?}");
         } else {
             self.now_playing = Some(np);
         }
@@ -286,14 +299,16 @@ impl CarPlayServerSession {
                 wifi: Self::wifi(&identity),
                 identity,
                 now_playing: None,
-                now_playing_summary: NowPlayingSummary::default(),
                 now_playing_next_cover_art: None,
-                incoming_artwork: BTreeSet::new(),
+                incoming_artwork: BTreeMap::new(),
+                now_playing_summary: NowPlayingSummary::default(),
                 early_artwork: None,
-                cover_art_transfer_start: None,
                 events_rx: events_rx0,
                 events_tx: events_tx1,
                 gps_sub: false,
+                guidance_identified: false,
+                guidance_authenticated: false,
+                guidance_handle: None,
             },
             events_tx0,
             events_rx1,
@@ -448,6 +463,9 @@ impl CarPlayServerSession {
             }];
         }
 
+        if identity.over_wireless_carplay && !identity.route_guidance.send.is_empty() {
+            identity.route_guidance.advertise(&mut id);
+        }
         id
     }
 
@@ -469,6 +487,10 @@ impl CarPlayServerSession {
 
 #[async_trait]
 impl CsmSession for CarPlayServerSession {
+    fn preserve_wire_payload(&self, id: u16) -> bool {
+        self.identity.over_wireless_carplay && self.identity.route_guidance.receive.contains(&id)
+    }
+
     async fn start(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
         self.publish(CarPlayServerSessionEventTx::SessionStarted(handle));
         Ok(())
@@ -486,16 +508,19 @@ impl CsmSession for CarPlayServerSession {
                     self.early_artwork = None;
                 }
                 if file_type == u16::from(catplay_csm::files::FileTransferSetupMetaType::NowPlayingArtworkData) {
-                    self.incoming_artwork.insert(id);
+                    self.incoming_artwork.insert(id, Instant::now());
                 }
             }
-            CsmFileTransferEvent::Completed { data, size, file_type, .. }
-                if self.incoming_artwork.remove(&id)
-                    && file_type == u16::from(catplay_csm::files::FileTransferSetupMetaType::NowPlayingArtworkData) =>
-            {
+            CsmFileTransferEvent::Completed { data, size, file_type, .. } => {
+                let Some(start) = self.incoming_artwork.remove(&id) else {
+                    debug!("Ignored event for file transfer id {id}");
+                    return Ok(());
+                };
+                if file_type != u16::from(catplay_csm::files::FileTransferSetupMetaType::NowPlayingArtworkData) {
+                    return Ok(());
+                }
+                info!("New cover art with size {size}; took {:?}", start.elapsed());
                 if Some(id) == self.now_playing_next_cover_art {
-                    let transfer_start = self.cover_art_transfer_start.unwrap_or(Instant::now());
-                    info!("New cover art with size {size}; took {:?}", Instant::now() - transfer_start);
                     self.publish(CarPlayServerSessionEventTx::CoverArt(data));
                 } else if self.identity.over_wireless_carplay {
                     // The file and NowPlaying announcement travel on separate iAP2 channels.
@@ -522,14 +547,40 @@ impl CsmSession for CarPlayServerSession {
     }
 
     async fn respond(&mut self, packet: CsmPacketBox, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
+        if packet.cast::<CsmUnknownPacket>().is_some_and(|raw| self.preserve_wire_payload(raw.id())) {
+            if self.guidance_handle.is_some() {
+                self.publish(CarPlayServerSessionEventTx::GuidanceUpdate(_handle, packet));
+            }
+            return Ok(());
+        }
         debug!("Received from iPhone @ {:?}: {:?}", Instant::now() - self.start, packet);
 
-        // if let Some(_) = packet.cast::<IdentificationAccepted>() {
-        //     _handle.send(&PowerSourceUpdate {
-        //         available_current_for_device: Some(1000),
-        //         device_battery_should_charge_if_power_is_present: Some(true),
-        //     })?;
-        // }
+        if self.identity.over_wireless_carplay && self.identity.route_guidance.updates_enabled() {
+            if packet.cast::<StartIdentification>().is_some() {
+                self.guidance_identified = false;
+                if let Some(active) = self.guidance_handle.take() {
+                    self.publish(CarPlayServerSessionEventTx::GuidanceClosed(active));
+                }
+            }
+            self.guidance_identified |= packet.cast::<IdentificationAccepted>().is_some();
+            self.guidance_authenticated |= packet.cast::<AuthenticationSucceeded>().is_some();
+            if self.guidance_identified && self.guidance_authenticated && self.guidance_handle.is_none() {
+                self.guidance_handle = Some(_handle.clone());
+                self.publish(CarPlayServerSessionEventTx::GuidanceReady(
+                    _handle.clone(),
+                    self.identity.route_guidance.clone(),
+                ));
+            }
+        }
+        if packet.cast::<RouteGuidanceUpdate>().is_some()
+            || packet.cast::<RouteGuidanceManeuverInformation>().is_some()
+            || packet.cast::<LaneGuidanceInformation>().is_some()
+        {
+            if self.guidance_handle.is_some() {
+                self.publish(CarPlayServerSessionEventTx::GuidanceUpdate(_handle, packet));
+            }
+            return Ok(());
+        }
 
         if let Some(np) = packet.cast::<NowPlayingUpdate>() {
             self.on_now_playing(np.clone());
@@ -588,6 +639,9 @@ impl CsmSession for CarPlayServerSession {
 
 impl Drop for CarPlayServerSession {
     fn drop(&mut self) {
+        if let Some(handle) = self.guidance_handle.take() {
+            self.publish(CarPlayServerSessionEventTx::GuidanceClosed(handle));
+        }
         self.publish(CarPlayServerSessionEventTx::SessionEnded);
     }
 }
@@ -615,6 +669,31 @@ mod tests {
         assert_eq!(session.now_playing_next_cover_art, None);
         session.on_now_playing(item("B", Some(128)));
         assert_eq!(session.now_playing_next_cover_art, Some(128));
+    }
+
+    #[test]
+    fn wireless_identity_keeps_the_wifi_component_distinct_from_the_nac_cluster() {
+        let nac = IdentificationInformation {
+            route_guidance_display_component: vec![RouteGuidanceDisplayComponent {
+                identifier: 2,
+                name: "Cluster".into(),
+                ..Default::default()
+            }],
+            messages_sent_by_accessory: IdentificationInformation::pack_ids(&[0x5200, 0x5203]),
+            messages_received_from_device: IdentificationInformation::pack_ids(&[0x5201, 0x5202, 0x5204]),
+            ..Default::default()
+        };
+        let identity = CarPlaySessionIdentity {
+            over_wireless_carplay: true,
+            wants_now_playing: true,
+            route_guidance: RouteGuidanceProfile::from_head_unit(&nac),
+            ..Default::default()
+        };
+        let id = CarPlayServerSession::id(&identity);
+        assert_eq!(id.wireless_car_play_transport_component[0].transport_component_identifier, 2);
+        assert_eq!(id.route_guidance_display_component[0].identifier, 3);
+        assert!(id.wants_tx(0x5200) && id.wants_rx(0x5204));
+        assert!(id.wants_tx(StartNowPlayingUpdates::PACKET_ID) && id.wants_rx(NowPlayingUpdate::PACKET_ID));
     }
 
     #[test]
