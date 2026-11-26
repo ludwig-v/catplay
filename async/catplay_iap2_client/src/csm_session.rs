@@ -28,6 +28,11 @@ pub trait CsmSession: Send + Sync + 'static {
     /// An error from this method will be treated as a signal to terminate the session.
     async fn respond(&mut self, packet: CsmPacketBox, handle: CsmClientHandleRef) -> CsmSessionResult<()>;
 
+    /// Opt in to receiving a CsmUnknownPacket for a known ID to preserve peer-specific fields.
+    fn preserve_wire_payload(&self, _id: u16) -> bool {
+        false
+    }
+
     /// Called with a decoded iAP1 message in downgrade mode.
     async fn on_legacy_message(
         &mut self,
@@ -47,6 +52,10 @@ pub trait CsmSession: Send + Sync + 'static {
 
 #[async_trait]
 impl CsmSession for Box<dyn CsmSession> {
+    fn preserve_wire_payload(&self, id: u16) -> bool {
+        self.as_ref().preserve_wire_payload(id)
+    }
+
     async fn start(&mut self, handle: CsmClientHandleRef) -> CsmSessionResult<()> {
         self.as_mut().start(handle).await
     }

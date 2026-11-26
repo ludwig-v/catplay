@@ -12,14 +12,20 @@ impl CsmPacketRegistry {
     ///
     /// Returns None for packets with incomplete header.
     pub fn decode(&self, data: &[u8]) -> Option<CsmPacketBox> {
+        self.decode_preserving(data, |_| false)
+    }
+
+    /// Keep selected messages in their original wire representation when relaying them to another peer.
+    pub fn decode_preserving(&self, data: &[u8], preserve: impl FnOnce(u16) -> bool) -> Option<CsmPacketBox> {
         let packet = CsmPacketWithPayload::try_from(data).ok()?;
         let (header, payload) = packet.split();
 
-        let packet = self.create_by_id_from_bytes(header.id, payload);
-        match packet {
-            Some(p) => Some(p),
-            None => Some(CsmUnknownPacket(header.id, payload.into()).into()),
+        if !preserve(header.id)
+            && let Some(known) = self.create_by_id_from_bytes(header.id, payload)
+        {
+            return Some(known);
         }
+        Some(CsmUnknownPacket(header.id, payload.into()).into())
     }
 
     /// Encodes a known packet with ID from the registry, including special case of `CsmUnknownPacket`.

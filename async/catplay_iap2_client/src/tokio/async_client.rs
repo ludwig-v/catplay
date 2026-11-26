@@ -475,7 +475,7 @@ impl AsyncClient {
                     trace!("Received CSM bytes: {value:?}");
 
                     let registry = CsmPacketRegistry::static_registry();
-                    let Some(pkt) = registry.decode(&value) else {
+                    let Some(pkt) = registry.decode_preserving(&value, |id| self.session.preserve_wire_payload(id)) else {
                         return Err(CsmSessionError::ReceivedCorruptedCsmPayload);
                     };
 
@@ -619,6 +619,56 @@ mod tests {
                 peer.read_exact(&mut rest).await.unwrap();
                 assert_eq!(&rest, &frame[1..]);
                 done.await.unwrap();
+            } => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn wireless_receiver_preserves_selected_csm_payloads_through_the_session() {
+        use catplay_csm::decoder::{CsmPacketId, CsmUnknownPacket};
+        use catplay_csm::msg::RouteGuidanceUpdate;
+
+        struct Observer(futures::channel::mpsc::UnboundedSender<CsmPacketBox>);
+
+        #[async_trait::async_trait]
+        impl CsmSession for Observer {
+            fn preserve_wire_payload(&self, id: u16) -> bool {
+                id == 0x5201
+            }
+            async fn start(&mut self, _: CsmClientHandleRef) -> CsmSessionResult<()> {
+                Ok(())
+            }
+            async fn respond(&mut self, packet: CsmPacketBox, _: CsmClientHandleRef) -> CsmSessionResult<()> {
+                self.0.unbounded_send(packet).unwrap();
+                Ok(())
+            }
+        }
+
+        let (a, b) = duplex(11);
+        let compact = vec![0, 5, 0, 13, 7, 0, 5, 0x71, 0x32, 0xaa];
+        let data = compact.clone();
+        let sender = CsmSessionCallbacks::new(
+            move |handle| {
+                let raw = CsmPacketBox::from(CsmUnknownPacket(RouteGuidanceUpdate::PACKET_ID, data.clone()));
+                async move {
+                    handle.send(&raw)?;
+                    handle.send(&RouteGuidanceManeuverInformation::default())
+                }
+            },
+            |_, _| async { Ok(()) },
+        );
+        let (tx, mut received) = futures::channel::mpsc::unbounded();
+        let observer: CsmSessionBox = Box::new(Observer(tx));
+        let (phone, phone_tx) = AsyncClient::new(true, CsmRemote::airplay(), Box::new(sender));
+        let (car, car_tx) = AsyncClient::new(false, CsmRemote::airplay(), observer);
+        tokio::select! {
+            _ = drive(AsyncClientStream::new(phone, phone_tx, a)) => unreachable!(),
+            _ = drive(AsyncClientStream::new(car, car_tx, b)) => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing wireless CSM"),
+            _ = async {
+                let packet = received.next().await.unwrap();
+                assert_eq!(packet.cast::<CsmUnknownPacket>().unwrap().payload(), &compact);
+                assert!(received.next().await.unwrap().cast::<RouteGuidanceManeuverInformation>().is_some());
             } => {}
         }
     }
