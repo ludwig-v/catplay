@@ -4,7 +4,10 @@
 
 use catplay_carplay_rx_gadget::CarPlayServerSessionEventTx;
 use catplay_carplay_tx_gadget::carplay_client_session::{CarPlayClientSessionEventTx, now_playing_cleared};
-use catplay_csm::msg::NowPlayingUpdate;
+use catplay_csm::{
+    files::FileTransferSetupMetaType,
+    msg::{NowPlayingUpdate, NowPlayingUpdateMediaItemAttributes},
+};
 use catplay_iap2_client::CsmClientHandleRef;
 use catplay_util::{AbortOnDropHandle, mpsc, spawn};
 use futures::{StreamExt, select};
@@ -44,6 +47,7 @@ async fn run(
     mut head_unit: mpsc::UnboundedReceiver<CarPlayClientSessionEventTx>,
 ) {
     let mut now_playing = NowPlayingRelay::default();
+    let mut artwork = ArtworkRelay::default();
     let mut head_unit_handle: Option<CsmClientHandleRef> = None;
     // The iPhone repeats NowPlaying several times a second; only title changes are logged at info
     let mut logged_title: Option<String> = None;
@@ -58,10 +62,12 @@ async fn run(
                 Some(CarPlayServerSessionEventTx::SessionStarted(_)) => info!("iAP2 bridge: iPhone session started"),
                 Some(CarPlayServerSessionEventTx::SessionEnded) => {
                     info!("iAP2 bridge: iPhone session ended");
+                    artwork.replace(Vec::new());
                     let out = now_playing.phone_ended();
                     forward(&mut head_unit_handle, out, &mut logged_title);
                 }
-                // Cover art and GPS are not bridged
+                Some(CarPlayServerSessionEventTx::CoverArt(data)) => artwork.replace(data),
+                Some(CarPlayServerSessionEventTx::CoverArtInvalidated | CarPlayServerSessionEventTx::CoverArtFailure) => artwork.invalidate(),
                 Some(_) => {}
                 None => break,
             },
@@ -69,26 +75,116 @@ async fn run(
                 Some(CarPlayClientSessionEventTx::SessionStarted(handle)) => {
                     info!("iAP2 bridge: head unit session started");
                     head_unit_handle = Some(handle);
+                    artwork.sent_image = false;
+                    artwork.in_flight = None;
+                    artwork.subscribe(false);
                     now_playing.head_unit_started();
                 }
-                Some(CarPlayClientSessionEventTx::NowPlayingRequested) => {
+                Some(CarPlayClientSessionEventTx::NowPlayingRequested { artwork: requested }) => {
                     info!("iAP2 bridge: head unit subscribed to NowPlaying");
+                    artwork.subscribe(requested);
                     logged_title = None;
                     let out = now_playing.head_unit_requested();
                     forward(&mut head_unit_handle, out, &mut logged_title);
                 }
                 Some(CarPlayClientSessionEventTx::NowPlayingStopped) => {
                     info!("iAP2 bridge: head unit unsubscribed from NowPlaying");
+                    artwork.subscribe(false);
                     now_playing.head_unit_stopped();
                 }
                 Some(CarPlayClientSessionEventTx::SessionEnded) => {
                     info!("iAP2 bridge: head unit session ended");
                     head_unit_handle = None;
+                    artwork.in_flight = None;
+                    artwork.subscribe(false);
                     now_playing.head_unit_ended();
+                }
+                Some(CarPlayClientSessionEventTx::ArtworkTransferEnded { id, success }) => {
+                    artwork.finished(id, success);
                 }
                 None => break,
             },
         }
+        if let Some(handle) = &head_unit_handle {
+            artwork.flush(handle.as_ref());
+        }
+    }
+}
+
+/// Keep only the current cover. A new USB subscription replays it once, even if the
+/// phone finished its transfer before the head unit subscribed. Send a clear only after real artwork.
+#[derive(Default)]
+struct ArtworkRelay {
+    data: Option<Vec<u8>>,
+    subscribed: bool,
+    pending: bool,
+    sent_image: bool,
+    // A new announcement supersedes an unfinished USB transfer using a different ID.
+    in_flight: Option<u8>,
+}
+
+impl ArtworkRelay {
+    fn finished(&mut self, id: u8, success: bool) {
+        if self.in_flight != Some(id) {
+            return;
+        }
+        self.in_flight = None;
+        if success {
+            info!("iAP2 bridge: head unit acknowledged artwork transfer {id}");
+        } else {
+            warn!("iAP2 bridge: head unit rejected artwork transfer {id}");
+        }
+    }
+
+    fn subscribe(&mut self, requested: bool) {
+        self.subscribed = requested;
+        self.pending = requested && self.data.is_some();
+    }
+
+    fn invalidate(&mut self) {
+        // An incoming transfer is starting; the next Completed event may carry real artwork.
+        self.data = None;
+        self.pending = false;
+    }
+
+    fn replace(&mut self, data: Vec<u8>) {
+        if self.data.as_ref() != Some(&data) {
+            self.data = Some(data);
+            self.pending = true;
+        }
+    }
+
+    fn flush(&mut self, handle: &dyn catplay_iap2_client::CsmClientHandle) {
+        if !self.subscribed || !self.pending {
+            return;
+        }
+        let Some(data) = &self.data else { return };
+        if data.is_empty() && !self.sent_image {
+            self.pending = false;
+            return;
+        }
+        let Some(id) = handle.send_file_reserve() else { return };
+        let update = NowPlayingUpdate {
+            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
+                media_item_artwork_file_transfer_identifier: Some(id),
+                ..Default::default()
+            }),
+            playback_attributes: None,
+        };
+        if let Err(err) = handle.send(&update) {
+            handle.cancel_reserved_file(id);
+            warn!("iAP2 bridge: could not announce artwork: {err}");
+            return;
+        }
+        if let Some(old) = self.in_flight.take() {
+            handle.cancel_active_file(old);
+            info!("iAP2 bridge: superseded artwork transfer {old} with {id}");
+        }
+        self.sent_image = !data.is_empty();
+        handle.send_file(id, FileTransferSetupMetaType::NowPlayingArtworkData.into(), &[], data.clone());
+        self.in_flight = Some(id);
+        self.pending = false;
+        info!("iAP2 bridge: queued {} artwork bytes to head unit, transfer {id}", data.len());
     }
 }
 
@@ -144,7 +240,7 @@ impl NowPlayingRelay {
 
     /// A merged NowPlaying from the iPhone; forwarded when the head unit is subscribed.
     pub fn phone_now_playing(&mut self, mut np: NowPlayingUpdate) -> Option<NowPlayingUpdate> {
-        // File transfers (artwork, queue list) exist on the phone link only; never announce them.
+        // Transfer IDs are link-local. ArtworkRelay announces its own USB ID after receiving the file.
         if let Some(item) = np.media_item_attributes.as_mut() {
             item.media_item_artwork_file_transfer_identifier = None;
         }
@@ -168,9 +264,107 @@ impl NowPlayingRelay {
 
 #[cfg(test)]
 mod tests {
-    use catplay_csm::msg::{NowPlayingUpdateMediaItemAttributes, NowPlayingUpdate, NowPlayingUpdatePlaybackAttributes};
+    use catplay_csm::decoder::{AsCsmPacket, CsmPacketBox};
+    use catplay_csm::msg::{NowPlayingUpdate, NowPlayingUpdateMediaItemAttributes, NowPlayingUpdatePlaybackAttributes};
+    use catplay_iap2_client::{CsmClientHandle, CsmRemote, CsmSessionResult, CsmSessionStatus};
+    use std::sync::Mutex;
 
     use super::*;
+
+    #[derive(Default)]
+    struct ArtworkSink {
+        next_id: Mutex<Option<u8>>,
+        announced: Mutex<Vec<u8>>,
+        files: Mutex<Vec<(u8, Vec<u8>)>>,
+        cancelled: Mutex<Vec<u8>>,
+    }
+
+    impl CsmClientHandle for ArtworkSink {
+        fn disconnect(&self) {}
+        fn is_server(&self) -> bool {
+            true
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn is_downgrade(&self) -> bool {
+            false
+        }
+        fn is_writable(&self) -> bool {
+            true
+        }
+        fn remote(&self) -> &CsmRemote {
+            &CsmRemote::UsbGadget
+        }
+        fn status(&self) -> CsmSessionStatus {
+            CsmSessionStatus::Writable
+        }
+        fn send(&self, packet: &dyn AsCsmPacket) -> CsmSessionResult<()> {
+            let np = packet.as_csm().cast::<NowPlayingUpdate>().unwrap();
+            self.announced.lock().unwrap().push(
+                np.media_item_attributes
+                    .as_ref()
+                    .unwrap()
+                    .media_item_artwork_file_transfer_identifier
+                    .unwrap(),
+            );
+            Ok(())
+        }
+        fn send_all(&self, _: &[CsmPacketBox]) -> CsmSessionResult<()> {
+            unreachable!()
+        }
+        fn send_file_reserve(&self) -> Option<u8> {
+            self.next_id.lock().unwrap().take()
+        }
+        fn cancel_reserved_file(&self, id: u8) {
+            *self.next_id.lock().unwrap() = Some(id);
+        }
+        fn cancel_active_file(&self, id: u8) {
+            self.cancelled.lock().unwrap().push(id);
+        }
+        fn send_file(&self, id: u8, ty: u16, setup: &[u8], data: Vec<u8>) {
+            assert_eq!(ty, u16::from(FileTransferSetupMetaType::NowPlayingArtworkData));
+            assert!(setup.is_empty());
+            assert_eq!(self.announced.lock().unwrap().last(), Some(&id));
+            self.files.lock().unwrap().push((id, data));
+        }
+    }
+
+    #[test]
+    fn artwork_is_announced_once_per_subscription_using_the_usb_id_and_matching_bytes() {
+        let sink = ArtworkSink::default();
+        let mut relay = ArtworkRelay::default();
+        relay.subscribe(true);
+        relay.replace(Vec::new());
+        relay.flush(&sink);
+        assert!(relay.in_flight.is_none());
+        relay.subscribe(false);
+        relay.replace(vec![1, 2, 3]);
+        *sink.next_id.lock().unwrap() = Some(129);
+        relay.flush(&sink);
+        assert!(sink.files.lock().unwrap().is_empty());
+        relay.subscribe(true);
+        relay.flush(&sink);
+        relay.flush(&sink);
+        relay.subscribe(false);
+        relay.replace(vec![4, 5]);
+        relay.flush(&sink);
+        relay.subscribe(true);
+        *sink.next_id.lock().unwrap() = Some(130);
+        relay.flush(&sink);
+        relay.finished(129, true); // late acknowledgement of the superseded transfer
+        assert_eq!(relay.in_flight, Some(130));
+        assert_eq!(*sink.cancelled.lock().unwrap(), vec![129]);
+        relay.invalidate();
+        relay.flush(&sink);
+        relay.replace(Vec::new()); // explicit no-art update after an actual cover
+        *sink.next_id.lock().unwrap() = Some(131);
+        relay.flush(&sink);
+        assert_eq!(
+            *sink.files.lock().unwrap(),
+            vec![(129, vec![1, 2, 3]), (130, vec![4, 5]), (131, vec![])]
+        );
+    }
 
     fn song(title: &str) -> NowPlayingUpdate {
         NowPlayingUpdate {

@@ -10,6 +10,7 @@ pub struct FileSession {
     tx: FileTransferTransmitter,
     rx: FileTransferReceiver,
     server: bool,
+    pub(crate) version: u8,
 
     queue_tx: VecDeque<FileTransferPayload>,
     local_events: VecDeque<(u8, FileTransferEvent)>,
@@ -23,6 +24,7 @@ impl FileSession {
             queue_tx: VecDeque::new(),
             local_events: VecDeque::new(),
             server,
+            version: 2,
         }
     }
 
@@ -35,12 +37,27 @@ impl FileSession {
     }
 
     pub fn send_file(&mut self, id: FileTransferReserved, file_type: u16, setup_data: &[u8], source: FileTransferOutgoingSource) {
-        let ret = self
+        let (transfer, mut setup) = self
             .tx
             .setup(id, file_type, setup_data, source)
             .expect("duplicate send_file");
+        if self.version == 1 {
+            // The original Setup datagram contains just the big-endian 64-bit size after the opcode.
+            setup.payload.truncate(8);
+        }
+        log::info!(
+            "iAP2 file TX: SETUP id={} session v{} ({} setup bytes)",
+            transfer.0,
+            self.version,
+            setup.payload.len()
+        );
+        self.queue_tx.push_back(setup);
+    }
 
-        self.queue_tx.push_back(ret.1);
+    pub fn cancel_active(&mut self, id: u8) {
+        if let Some(cancel) = self.tx.cancel(super::FileTransferCancellable(id)) {
+            self.queue_tx.push_back(cancel);
+        }
     }
 
     pub fn dequeue_local_event(&mut self) -> Option<(u8, FileTransferEvent)> {
@@ -60,6 +77,17 @@ impl FileSession {
         };
 
         let file_id = f.file_id;
+        if (file_id >= 128) == self.server
+            && matches!(
+                f.op,
+                crate::FileTransferOp::Start
+                    | crate::FileTransferOp::Success
+                    | crate::FileTransferOp::Failure
+                    | crate::FileTransferOp::Cancel
+            )
+        {
+            log::info!("iAP2 file TX: peer {:?} id={file_id}", f.op);
+        }
 
         debug!("Feeding: {f:?} [server={}]", self.server);
 

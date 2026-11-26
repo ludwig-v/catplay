@@ -206,10 +206,44 @@ fn setup_for_unknown_transfer_id_is_cancelled_and_reclaimed_end_to_end() {
     assert!(server_cancelled);
     assert!(client_cancelled);
 
-    let reclaimed = test
-        .server
-        .files()
-        .reserve_file_tx()
-        .expect("reclaimed server file id");
-    assert_eq!(reclaimed.0, file_id);
+    let ids: Vec<_> = core::iter::from_fn(|| test.server.files().reserve_file_tx().map(|id| id.0)).collect();
+    assert_eq!(ids.len(), 127);
+    assert_eq!(ids.last(), Some(&file_id));
+}
+
+#[test]
+fn legacy_and_typed_setup_encode_and_decode_and_allow_supersession() {
+    use crate::{LinkSession, files::FileSession};
+    for version in [1, 2] {
+        let mut session = FileSession::new(true);
+        session.version = version;
+        let id = session.reserve_file_tx().unwrap();
+        let old = id.0;
+        session.send_file(id, 2, &[], FileTransferOutgoingSource::VecData(vec![0xaa; 333]));
+        let bytes = session.dequeue_tx(128).unwrap();
+        assert_eq!(&bytes[..2], &[old, FileTransferOp::Setup as u8]);
+        assert_eq!(&bytes[2..10], &333u64.to_be_bytes());
+        let suffix: &[u8] = if version == 1 { &[] } else { &[0, 2] };
+        assert_eq!(&bytes[10..], suffix);
+        let wire = FileTransferPayload {
+            file_id: old,
+            op: FileTransferOp::Setup,
+            payload: bytes[2..].into(),
+        };
+        assert_eq!(
+            FileTransferEvent::try_from(&wire),
+            Ok(FileTransferEvent::Setup {
+                size: 333,
+                file_type: if version == 1 { 0 } else { 2 },
+                setup_data: vec![]
+            })
+        );
+        let new_id = session.reserve_file_tx().unwrap();
+        assert_ne!(old, new_id.0);
+        session.cancel_active(old);
+        assert_eq!(session.dequeue_tx(128).unwrap(), vec![old, FileTransferOp::Cancel as u8]);
+        let next = new_id.0;
+        session.send_file(new_id, 2, &[], FileTransferOutgoingSource::VecData(vec![0xbb; 200]));
+        assert_eq!(session.dequeue_tx(128).unwrap()[0], next);
+    }
 }

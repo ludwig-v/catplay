@@ -171,6 +171,14 @@ impl LinkLayer {
     const DETECT_RETRANSMIT: Duration = Duration::from_millis(200);
 
     pub fn files(&mut self) -> &mut FileSession {
+        if let Some(session) = self
+            .local_lsp
+            .sessions
+            .iter()
+            .find(|s| s.session_type == SessionType::FileTransfer)
+        {
+            self.files.version = session.version;
+        }
         &mut self.files
     }
 

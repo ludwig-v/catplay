@@ -186,6 +186,19 @@ impl CsmClientHandle for AsyncHandle {
         );
         self.notify.notify();
     }
+
+    fn cancel_active_file(&self, id: u8) {
+        self.link.lock().unwrap().files().cancel_active(id);
+        self.notify.notify();
+    }
+
+    fn cancel_reserved_file(&self, file_id: u8) {
+        self.link
+            .lock()
+            .unwrap()
+            .files()
+            .cancel_file_tx(FileTransferReserved(file_id));
+    }
 }
 
 impl CsmClient for AsyncClient {
@@ -312,12 +325,38 @@ impl AsyncClient {
     }
 
     fn on_file_event(&mut self, id: u8, file: FileTransferEvent) -> Option<(u8, CsmFileTransferEvent)> {
+        // The high half of the ID space belongs to the device, the low half to the accessory.
+        if (id >= 128) == self.server {
+            let success = match file {
+                FileTransferEvent::Success => true,
+                FileTransferEvent::Failure | FileTransferEvent::Cancel => false,
+                _ => return None,
+            };
+            return Some((id, CsmFileTransferEvent::Sent { success }));
+        }
         match file {
             FileTransferEvent::Setup {
                 size,
                 file_type,
                 setup_data,
             } => {
+                // Bound concurrent artwork allocations on the X1600 before reserving memory.
+                if self.remote == CsmRemote::AirPlay
+                    && file_type == u16::from(catplay_csm::files::FileTransferSetupMetaType::NowPlayingArtworkData)
+                {
+                    const ARTWORK_BUDGET: u64 = 2 * 1024 * 1024;
+                    self.files.remove(&id);
+                    let reserved: u64 = self
+                        .files
+                        .values()
+                        .filter(|file| file.file_type == file_type)
+                        .map(|file| file.size)
+                        .sum();
+                    if size > ARTWORK_BUDGET.saturating_sub(reserved) {
+                        warn!("Skipping artwork {id} ({size} bytes, {reserved} already reserved)");
+                        return Some((id, CsmFileTransferEvent::Cancelled));
+                    }
+                }
                 if size > isize::MAX as u64 {
                     // Not valid for buffer allocation at all.
                     return None;
@@ -362,6 +401,16 @@ impl AsyncClient {
                 match complete {
                     true => {
                         let transfer = self.files.remove(&id).unwrap();
+                        if transfer.file_type == u16::from(catplay_csm::files::FileTransferSetupMetaType::NowPlayingArtworkData)
+                            && transfer.data.len() as u64 != transfer.size
+                        {
+                            warn!(
+                                "Incomplete artwork {id}: received {} of {} bytes",
+                                transfer.data.len(),
+                                transfer.size
+                            );
+                            return Some((id, CsmFileTransferEvent::Cancelled));
+                        }
                         Some((
                             id,
                             CsmFileTransferEvent::Completed {
@@ -474,6 +523,7 @@ impl AsyncClient {
                                 debug!("File completed @ {id}: size={size} file_type={file_type}")
                             }
                             CsmFileTransferEvent::Cancelled => debug!("File cancelled @ {id}"),
+                            CsmFileTransferEvent::Sent { success } => debug!("Outgoing file {id} finished: {success}"),
                         }
                         self.session
                             .on_file_event(id, local_event, self.handle.clone())

@@ -59,6 +59,10 @@ pub trait CsmClientHandle: Send + Sync {
     }
 
     fn send_file_reserve(&self) -> Option<u8>;
+    fn cancel_reserved_file(&self, file_id: u8);
+
+    /// Cancel a started transfer, notify the peer, and release its local ID.
+    fn cancel_active_file(&self, id: u8);
 
     fn send_file(&self, file_id: u8, file_type: u16, setup_data: &[u8], source: Vec<u8>);
 }

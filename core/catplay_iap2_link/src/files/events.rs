@@ -23,6 +23,13 @@ impl TryFrom<&FileTransferPayload> for FileTransferEvent {
             FileTransferOp::Cancel => FileTransferEvent::Cancel,
             FileTransferOp::Pause => FileTransferEvent::Pause,
             FileTransferOp::Setup => {
+                if payload.len() == 8 {
+                    return Ok(FileTransferEvent::Setup {
+                        size: u64::from_be_bytes(payload[..8].try_into().unwrap()),
+                        file_type: 0, // Version 1 conveys the purpose in the control session.
+                        setup_data: Vec::new(),
+                    });
+                }
                 if payload.len() < 10 {
                     return Err(());
                 }

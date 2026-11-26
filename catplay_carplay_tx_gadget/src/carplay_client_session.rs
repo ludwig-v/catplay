@@ -21,9 +21,15 @@ pub enum CarPlayClientSessionEventTx {
     /// The head unit's iAP2 session is up; the handle can be used to send to the head unit.
     SessionStarted(CsmClientHandleRef),
     /// The head unit asked for NowPlaying updates.
-    NowPlayingRequested,
+    NowPlayingRequested {
+        artwork: bool,
+    },
     /// The head unit no longer wants NowPlaying updates.
     NowPlayingStopped,
+    ArtworkTransferEnded {
+        id: u8,
+        success: bool,
+    },
     /// The head unit's iAP2 session is gone.
     SessionEnded,
 }
@@ -709,6 +715,17 @@ impl CarPlayClientSession {
 }
 #[async_trait]
 impl CsmSession for CarPlayClientSession {
+    async fn on_file_event(
+        &mut self,
+        id: u8,
+        event: catplay_iap2_client::CsmFileTransferEvent,
+        _handle: CsmClientHandleRef,
+    ) -> CsmSessionResult<()> {
+        if let catplay_iap2_client::CsmFileTransferEvent::Sent { success } = event {
+            self.publish(CarPlayClientSessionEventTx::ArtworkTransferEnded { id, success });
+        }
+        Ok(())
+    }
     async fn on_legacy_message(
         &mut self,
         message: LingoMessage,
@@ -863,8 +880,16 @@ impl CsmSession for CarPlayClientSession {
 
         if let Some(snpu) = packet.cast::<StartNowPlayingUpdates>() {
             debug!("Got now playing request??: {snpu:?}");
-            self.send_now_playing(_handle.clone())?;
-            self.publish(CarPlayClientSessionEventTx::NowPlayingRequested);
+            if self.events.is_some() {
+                let artwork = snpu
+                    .media_item_attributes
+                    .as_ref()
+                    .is_some_and(|item| item.media_item_artwork_file_transfer_identifier == CsmFlag::Yes);
+                self.send(&now_playing_cleared(), &_handle)?;
+                self.publish(CarPlayClientSessionEventTx::NowPlayingRequested { artwork });
+            } else {
+                self.send_now_playing(_handle.clone())?;
+            }
         }
         if packet.cast::<StopNowPlayingUpdates>().is_some() {
             self.publish(CarPlayClientSessionEventTx::NowPlayingStopped);
@@ -1098,6 +1123,8 @@ mod legacy_tests {
             None
         }
         fn send_file(&self, _: u8, _: u16, _: &[u8], _: Vec<u8>) {}
+        fn cancel_reserved_file(&self, _: u8) {}
+        fn cancel_active_file(&self, _: u8) {}
     }
 
     fn communications_reply(request: StartCommunicationsUpdates) -> CommunicationsUpdate {
@@ -1567,6 +1594,8 @@ mod tests {
             None
         }
         fn send_file(&self, _file_id: u8, _file_type: u16, _setup_data: &[u8], _source: Vec<u8>) {}
+        fn cancel_reserved_file(&self, _: u8) {}
+        fn cancel_active_file(&self, _: u8) {}
     }
 
     #[test]

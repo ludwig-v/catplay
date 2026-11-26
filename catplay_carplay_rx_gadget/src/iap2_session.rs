@@ -1,4 +1,4 @@
-use std::{fmt, time::Instant};
+use std::{collections::BTreeSet, fmt, time::Instant};
 
 use async_trait::async_trait;
 use catplay_iap2_client::{CsmClientHandleRef, CsmFileTransferEvent, CsmSession, CsmSessionResult, tokio::ClientSessionHelper};
@@ -24,6 +24,8 @@ pub struct CarPlayServerSession {
     now_playing: Option<NowPlayingUpdate>,
     now_playing_summary: NowPlayingSummary,
     now_playing_next_cover_art: Option<u8>,
+    incoming_artwork: BTreeSet<u8>,
+    early_artwork: Option<(u8, Vec<u8>)>,
     cover_art_transfer_start: Option<Instant>,
 
     gps_sub: bool,
@@ -189,26 +191,37 @@ impl CarPlayServerSession {
     }
 
     pub fn on_now_playing(&mut self, np: NowPlayingUpdate) {
-        if self.now_playing.is_none() {
-            self.now_playing.replace(np);
-        } else {
-            if let Some(Some(artwork_file_transfer_id)) = np
-                .media_item_attributes
-                .as_ref()
-                .map(|m| m.media_item_artwork_file_transfer_identifier)
-                && Some(artwork_file_transfer_id) != self.now_playing_next_cover_art
-            {
-                info!("Cover art invalidated; waiting for transfer ID {artwork_file_transfer_id}");
-                self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
-
-                self.now_playing_next_cover_art
-                    .replace(artwork_file_transfer_id);
-                self.cover_art_transfer_start.replace(Instant::now());
+        let item = np.media_item_attributes.as_ref();
+        let old = self
+            .now_playing
+            .as_ref()
+            .and_then(|n| n.media_item_attributes.as_ref());
+        // NowPlaying is incremental. An elapsed-time update has no track or artwork fields.
+        let track_changed = old.zip(item).is_some_and(|(a, b)| {
+            fn changed<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+                a.as_ref().zip(b.as_ref()).is_some_and(|(a, b)| a != b)
             }
+            changed(&a.media_item_persistent_identifier, &b.media_item_persistent_identifier)
+                || changed(&a.media_item_title, &b.media_item_title)
+                || changed(&a.media_item_artist, &b.media_item_artist)
+                || changed(&a.media_item_album_title, &b.media_item_album_title)
+        });
+        let announced = item.and_then(|m| m.media_item_artwork_file_transfer_identifier);
+        if track_changed || (announced.is_some() && announced != self.now_playing_next_cover_art) {
+            if let Some(previous) = self.now_playing_next_cover_art {
+                // A completion already in flight for the previous track must not be cached or shown.
+                self.incoming_artwork.remove(&previous);
+            }
+            self.now_playing_next_cover_art = announced;
+            self.cover_art_transfer_start = announced.map(|_| Instant::now());
+            self.publish(CarPlayServerSessionEventTx::CoverArtInvalidated);
+        }
 
-            let latest = self.now_playing.as_mut().unwrap();
+        if let Some(latest) = self.now_playing.as_mut() {
             latest.deep_merge(np);
             debug!("Now playing: {latest:?}");
+        } else {
+            self.now_playing = Some(np);
         }
 
         if let Some(now_playing) = &self.now_playing {
@@ -220,17 +233,18 @@ impl CarPlayServerSession {
         }
 
         self.publish(CarPlayServerSessionEventTx::NowPlayingMerged(self.now_playing.clone().unwrap()));
+        if (announced.is_some() || track_changed)
+            && let Some((id, data)) = self.early_artwork.take()
+            && Some(id) == announced
+        {
+            self.publish(CarPlayServerSessionEventTx::CoverArt(data));
+        }
     }
 
-    /// NowPlaying subscription sent to the iPhone. Inside wireless CarPlay the session asks for no
-    /// file transfers (artwork, queue list): they would cross the same Wi-Fi link as the video and
-    /// are sized by the phone, and nothing on that path consumes them.
+    /// The wireless bridge consumes cover art. Playback queue files have no consumer.
     pub fn now_playing_request(identity: &CarPlaySessionIdentity) -> StartNowPlayingUpdates {
         let mut req = StartNowPlayingUpdates::all();
         if identity.over_wireless_carplay {
-            if let Some(attributes) = req.media_item_attributes.as_mut() {
-                attributes.media_item_artwork_file_transfer_identifier = CsmFlag::No;
-            }
             if let Some(playback) = req.playback_attributes.as_mut() {
                 playback.playback_queue_list_avail = CsmFlag::No;
                 playback.playback_queue_list_transfer_id = CsmFlag::No;
@@ -274,6 +288,8 @@ impl CarPlayServerSession {
                 now_playing: None,
                 now_playing_summary: NowPlayingSummary::default(),
                 now_playing_next_cover_art: None,
+                incoming_artwork: BTreeSet::new(),
+                early_artwork: None,
                 cover_art_transfer_start: None,
                 events_rx: events_rx0,
                 events_tx: events_tx1,
@@ -459,20 +475,46 @@ impl CsmSession for CarPlayServerSession {
     }
 
     async fn on_file_event(&mut self, id: u8, ev: CsmFileTransferEvent, _handle: CsmClientHandleRef) -> CsmSessionResult<()> {
-        if Some(id) != self.now_playing_next_cover_art {
-            debug!("Ignored event for file transfer id {id}");
-            return Ok(());
-        }
-
         match ev {
-            CsmFileTransferEvent::Completed { data, size, .. } => {
-                let transfer_start = self.cover_art_transfer_start.unwrap_or(Instant::now());
-                info!("New cover art with size {size}; took {:?}", Instant::now() - transfer_start);
-                self.publish(CarPlayServerSessionEventTx::CoverArt(data));
+            CsmFileTransferEvent::Offer { file_type, .. } => {
+                self.incoming_artwork.remove(&id);
+                if self
+                    .early_artwork
+                    .as_ref()
+                    .is_some_and(|(old_id, _)| *old_id == id)
+                {
+                    self.early_artwork = None;
+                }
+                if file_type == u16::from(catplay_csm::files::FileTransferSetupMetaType::NowPlayingArtworkData) {
+                    self.incoming_artwork.insert(id);
+                }
+            }
+            CsmFileTransferEvent::Completed { data, size, file_type, .. }
+                if self.incoming_artwork.remove(&id)
+                    && file_type == u16::from(catplay_csm::files::FileTransferSetupMetaType::NowPlayingArtworkData) =>
+            {
+                if Some(id) == self.now_playing_next_cover_art {
+                    let transfer_start = self.cover_art_transfer_start.unwrap_or(Instant::now());
+                    info!("New cover art with size {size}; took {:?}", Instant::now() - transfer_start);
+                    self.publish(CarPlayServerSessionEventTx::CoverArt(data));
+                } else if self.identity.over_wireless_carplay {
+                    // The file and NowPlaying announcement travel on separate iAP2 channels.
+                    self.early_artwork = Some((id, data));
+                }
             }
             CsmFileTransferEvent::Cancelled => {
-                warn!("Cover art transfer was cancelled at file id {id}");
-                self.publish(CarPlayServerSessionEventTx::CoverArtFailure);
+                self.incoming_artwork.remove(&id);
+                if self
+                    .early_artwork
+                    .as_ref()
+                    .is_some_and(|(old_id, _)| *old_id == id)
+                {
+                    self.early_artwork = None;
+                }
+                if Some(id) == self.now_playing_next_cover_art {
+                    warn!("Cover art transfer was cancelled at file id {id}");
+                    self.publish(CarPlayServerSessionEventTx::CoverArtFailure);
+                }
             }
             _ => {}
         }
@@ -555,7 +597,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn carplay_channel_now_playing_request_skips_file_transfers() {
+    fn artwork_tracks_first_item_metadata_deltas_and_reused_file_ids() {
+        let (mut session, _, _) = CarPlayServerSession::new(None, CarPlaySessionIdentity::default());
+        let item = |title: &str, id| NowPlayingUpdate {
+            media_item_attributes: Some(NowPlayingUpdateMediaItemAttributes {
+                media_item_title: Some(title.into()),
+                media_item_artwork_file_transfer_identifier: id,
+                ..Default::default()
+            }),
+            playback_attributes: None,
+        };
+        session.on_now_playing(item("A", Some(128)));
+        assert_eq!(session.now_playing_next_cover_art, Some(128));
+        session.on_now_playing(NowPlayingUpdate::default());
+        assert_eq!(session.now_playing_next_cover_art, Some(128));
+        session.on_now_playing(item("B", None));
+        assert_eq!(session.now_playing_next_cover_art, None);
+        session.on_now_playing(item("B", Some(128)));
+        assert_eq!(session.now_playing_next_cover_art, Some(128));
+    }
+
+    #[test]
+    fn wireless_now_playing_requests_artwork_but_skips_queue_files() {
         let identity = CarPlaySessionIdentity {
             wants_now_playing: true,
             over_wireless_carplay: true,
@@ -564,7 +627,7 @@ mod tests {
         let req = CarPlayServerSession::now_playing_request(&identity);
 
         let attrs = req.media_item_attributes.expect("media item attributes");
-        assert_eq!(attrs.media_item_artwork_file_transfer_identifier, CsmFlag::No);
+        assert_eq!(attrs.media_item_artwork_file_transfer_identifier, CsmFlag::Yes);
         assert_eq!(attrs.media_item_title, CsmFlag::Yes);
         let playback = req.playback_attributes.expect("playback attributes");
         assert_eq!(playback.playback_queue_list_avail, CsmFlag::No);

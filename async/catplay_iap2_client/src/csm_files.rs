@@ -12,4 +12,8 @@ pub enum CsmFileTransferEvent {
         setup_data: Vec<u8>,
     },
     Cancelled,
+    /// The peer acknowledged or rejected an outgoing transfer.
+    Sent {
+        success: bool,
+    },
 }

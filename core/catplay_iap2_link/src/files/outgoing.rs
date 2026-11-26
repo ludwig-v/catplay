@@ -168,6 +168,7 @@ impl FileTransferOutgoing {
 pub struct FileTransferTransmitter {
     server: bool,
     taken_ids: [bool; 255],
+    next_id: u8,
     pub(crate) outgoing: [Option<FileTransferOutgoing>; 255],
 }
 
@@ -179,6 +180,7 @@ impl FileTransferTransmitter {
         Self {
             server,
             taken_ids: [false; 255],
+            next_id: if server { 128 } else { 0 },
             outgoing: [const { None }; 255],
         }
     }
@@ -186,9 +188,10 @@ impl FileTransferTransmitter {
     pub fn reserve(&mut self) -> Option<FileTransferReserved> {
         let valid_range = if self.server { 128u8..255 } else { 0u8..127 };
 
-        for i in valid_range.clone() {
+        for i in (self.next_id..valid_range.end).chain(valid_range.start..self.next_id) {
             if !self.taken_ids[i as usize] {
                 self.taken_ids[i as usize] = true;
+                self.next_id = if i + 1 == valid_range.end { valid_range.start } else { i + 1 };
                 return Some(FileTransferReserved(i));
             }
         }
