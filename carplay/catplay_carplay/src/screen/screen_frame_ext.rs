@@ -14,6 +14,118 @@ use crate::{
     },
 };
 
+/// A decrypted screen record crossing between two independently timed and encrypted sessions.
+pub enum ScreenRelayRecord {
+    Config { frame: ScreenFrame, pts: Option<Instant> },
+    Video { frame: ScreenFrame, pts: Instant },
+}
+
+#[derive(Default)]
+pub struct ScreenRelayState {
+    respect_timestamps: Option<bool>,
+    // A config and its first picture can share one presentation time, even across a clock update.
+    config_time: Option<(NtpU64, Instant)>,
+}
+
+impl ScreenRelayState {
+    pub fn receive(&mut self, frame: ScreenFrame, clock: &dyn MediaClock) -> Option<ScreenRelayRecord> {
+        let stamp = NtpU64(frame.header.params[0].as_u64());
+        match frame.header.opcode {
+            ScreenOpCode::VideoConfig => {
+                let flags = frame.flags();
+                if !flags.contains(ScreenFlag::ClearScreen) || !frame.data.is_empty() {
+                    self.respect_timestamps = Some(flags.contains(ScreenFlag::RespectTimestamps));
+                }
+                let timed = flags.contains(ScreenFlag::RespectTimestamps) && stamp != NtpU64::ZERO;
+                let pts = timed.then(|| clock.decode_remote(stamp).unwrap_or_else(Instant::now));
+                self.config_time = pts.map(|pts| (stamp, pts));
+                Some(ScreenRelayRecord::Config { frame, pts })
+            }
+            ScreenOpCode::VideoFrame => {
+                let config_time = self.config_time.take();
+                let pts = if self.respect_timestamps? {
+                    config_time
+                        .filter(|(source, _)| *source == stamp)
+                        .map(|(_, pts)| pts)
+                        .or_else(|| clock.decode_remote(stamp))
+                        .unwrap_or_else(Instant::now)
+                } else {
+                    Instant::now()
+                };
+                Some(ScreenRelayRecord::Video { frame, pts })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ScreenRelayRecord {
+    pub fn for_transmit(self, clock: &dyn MediaClock) -> ScreenFrame {
+        let (mut frame, pts) = match self {
+            Self::Config { frame, pts } => (frame, pts),
+            Self::Video { frame, pts } => (frame, Some(pts)),
+        };
+        if let Some(pts) = pts {
+            frame.header.params[0] = Value64::from_u64(clock.encode_local(pts).0);
+        }
+        frame
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::clock::MediaClockSession;
+
+    #[test]
+    fn paired_config_and_picture_share_usb_presentation_time_before_sync() {
+        let phone = MediaClockSession::new();
+        let usb = MediaClockSession::new();
+        let mut relay = ScreenRelayState::default();
+        let source = 0x000a_9489_9088_87d5;
+        let mut config = ScreenFrame::default();
+        config.header.opcode = ScreenOpCode::VideoConfig;
+        config.header.small_param = [0, 0x16, 1];
+        config.header.params[0] = Value64::from_u64(source);
+        let mut picture = ScreenFrame::default();
+        picture.header.opcode = ScreenOpCode::VideoFrame;
+        picture.header.params[0] = Value64::from_u64(source);
+        let cfg = relay.receive(config, &phone).unwrap().for_transmit(&usb);
+        let pic = relay.receive(picture, &phone).unwrap().for_transmit(&usb);
+        assert_ne!(cfg.header.params[0].as_u64(), source);
+        assert_eq!(cfg.header.params[0].as_u64(), pic.header.params[0].as_u64());
+    }
+
+    #[test]
+    fn configuration_and_picture_metadata_survive_the_relay() {
+        let clock = MediaClockSession::new();
+        let mut state = ScreenRelayState::default();
+        let mut config = ScreenFrame::default();
+        config.header.opcode = ScreenOpCode::VideoConfig;
+        config.header.small_param = [3, (ScreenFlag::ClearScreen | ScreenFlag::UseFormatDescription).bits(), 8];
+        config.data = BytesMut::from(&b"opaque sample description"[..]);
+        let sent = state
+            .receive(config.clone(), &clock)
+            .unwrap()
+            .for_transmit(&clock);
+        assert_eq!(sent.header.small_param, config.header.small_param);
+        assert_eq!(sent.data, config.data);
+
+        let mut picture = ScreenFrame::default();
+        picture.header.opcode = ScreenOpCode::VideoFrame;
+        picture.header.small_param = [1, 0x80, 0x81];
+        picture.header.params[13] = Value64::from_u64(741);
+        picture.data = BytesMut::from(&[0, 2, 0x06, 0, 0, 2, 0x65, 3][..]);
+        let sent = state
+            .receive(picture.clone(), &clock)
+            .unwrap()
+            .for_transmit(&clock);
+        assert_eq!(sent.header.small_param, picture.header.small_param);
+        assert_eq!(sent.header.params[13].as_u64(), 741);
+        assert_eq!(sent.data, picture.data);
+    }
+}
+
 impl ScreenFrame {
     fn scan(&mut self, nal_size_len: usize, from_length_prefixed: bool) -> Result<(), NalError> {
         self.nal_offset_cache = AnnexBConverter::scan_only(&self.data, nal_size_len, from_length_prefixed)?;
@@ -151,6 +263,8 @@ impl ScreenFrame {
         let header = &mut frame.header;
         header.opcode = ScreenOpCode::VideoConfig;
         header.params[1] = Value64::from_f32_floor(avcc.width, avcc.height);
+        header.params[3] = Value64::new(avcc.view_area[0]);
+        header.params[4] = Value64::new(avcc.view_area[1]);
         header.small_param[1] |= ScreenFlag::Encrypted.bits();
 
         if avcc.respect_timestamps {
@@ -181,11 +295,6 @@ impl ScreenFrame {
         }
 
         let (width, height) = self.header.params[1].as_f32_floor();
-        /*let (view_origin_x, view_origin_y) = self.header.params[3].as_f32();
-        let (view_origin_x, view_origin_y) = (view_origin_x.floor() as u32, view_origin_y.floor() as u32);
-        let (view_width, view_height) = self.header.params[4].as_f32();
-        let (view_width, view_height) = (view_width.floor() as u32, view_height.floor() as u32);*/
-
         let flags = self.flags();
         let (avcc, hevc) = if flags.contains(ScreenFlag::UseFormatDescription) {
             let (tag, payload) = hvcc_sample_entry_extract_codec_config(&self.data)?;
@@ -214,6 +323,7 @@ impl ScreenFrame {
             width,
             height,
             respect_timestamps: flags.contains(ScreenFlag::RespectTimestamps),
+            view_area: [self.header.params[3].serialize(), self.header.params[4].serialize()],
         })
     }
 

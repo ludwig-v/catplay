@@ -15,6 +15,7 @@ use crate::{
     video::{AvccConfigExtended, EncodedVideoFrame},
 };
 pub struct ScreenTransmitProxy {
+    pub setup_features: Option<Vec<crate::msg::ControllerFeature>>,
     stream_latency: Duration,
 
     queue: Arc<Mutex<VecDeque<ScreenTransmitOp>>>,
@@ -28,6 +29,33 @@ pub struct ScreenTransmitProxy {
 }
 
 impl ScreenTransmitProxy {
+    /// Keep the original record order while bounding both control and video records.
+    pub async fn push_relay(&mut self, record: crate::screen::ScreenRelayRecord) -> Result<(), ScreenTransmitError> {
+        loop {
+            if self.is_closed() {
+                return Err(ScreenTransmitError::Closed);
+            }
+            {
+                let mut ops = self.queue.lock().unwrap();
+                if ops.len() < self.max_queued_frames.max(1) {
+                    ops.push_back(ScreenTransmitOp::Relay(record));
+                    self.notify_frame_added.notify();
+                    return Ok(());
+                }
+            }
+            event_select!(self.notify_frame_consumed);
+        }
+    }
+
+    pub fn push_clear(&mut self, frame: crate::screen::ScreenFrame) {
+        self.queue
+            .lock()
+            .unwrap()
+            .push_back(ScreenTransmitOp::Clear(frame));
+        self.last_config = None;
+        self.notify_frame_added.notify();
+    }
+
     pub fn new(
         stream_latency: Duration,
         queue: Arc<Mutex<VecDeque<ScreenTransmitOp>>>,
@@ -37,6 +65,7 @@ impl ScreenTransmitProxy {
         max_queue: usize,
     ) -> Self {
         Self {
+            setup_features: None,
             stream_latency,
             queue,
             closed,

@@ -10,7 +10,6 @@ use catplay_carplay::{
     screen::tx::ScreenTransmitProxy,
     video::Pts,
 };
-use catplay_tracing::ainfo;
 use catplay_util::{EventToken, LazyAsync, sleep, spawn};
 use catplay_util::{event_select, filling_slot, filling_slot_value, futures_xordered::FuturesOrdered, mpsc, oneshot};
 use futures::{FutureExt, future::BoxFuture};
@@ -279,7 +278,7 @@ impl CarManager {
             self.modes.clear_dirty();
 
             let modes = self.modes.modes_mut().serialize_to_state();
-            info!("Modes dirty, scheduling modesChanged {modes:?}");
+            log::info!("Modes dirty, scheduling modesChanged {modes:?}");
 
             let tx = self.car_state.clone();
             self.tx_queue
@@ -326,19 +325,30 @@ impl CarManager {
         }
     }
 
-    fn schedule_alt_screen_setup(&mut self, uuid: Option<String>) {
+    fn schedule_alt_screen_setup(
+        &mut self,
+        latency: Duration,
+        uuid: Option<String>,
+        setup_features: oneshot::Sender<Option<Vec<ControllerFeature>>>,
+    ) {
         info!("Scheduling alt screen SETUP for display {uuid:?}");
 
         let tx = self.car_state.clone();
         let (otx, orx) = oneshot::channel();
         self.alt_screen.set_pending_setup(orx);
+        let negotiated = self.iphone_features.clone();
 
         self.tx_queue.push_back(
             async move {
                 warn!("Alt screen SETUP start");
-                match tx.setup_alt_screen(Duration::from_millis(25), uuid).await {
-                    Ok(screen) => {
+                match tx.setup_alt_screen(latency, uuid).await {
+                    Ok(mut screen) => {
                         warn!("Alt screen SETUP end");
+                        let mut features = screen.setup_features.take();
+                        if let Some(list) = &mut features {
+                            list.retain(|feature| negotiated.contains(feature));
+                        }
+                        let _ = setup_features.send(features);
                         let _ = otx.send(screen);
                     }
                     // Not critical to session's sanity, the main screen continues to work without the alt screen
@@ -375,27 +385,55 @@ impl CarManager {
                 debug!("iPhone: screen");
                 self.overlay.set_iphone_peer_screen(Some(channel));
             }
-            TxAdapterOp::AltScreenChannel { channel, uuid } => {
+            TxAdapterOp::AltScreenChannel {
+                channel,
+                latency,
+                uuid,
+                setup_features,
+            } => {
                 debug!("iPhone: alt screen");
-                if let Some(screen) = self.alt_screen.set_iphone_screen(channel, uuid.clone()) {
+                if let Some(screen) = self.alt_screen.set_iphone_screen(channel) {
                     self.schedule_alt_screen_teardown(screen);
                 }
-                self.schedule_alt_screen_setup(uuid);
+                self.schedule_alt_screen_setup(latency, uuid, setup_features);
             }
             TxAdapterOp::NegotiateFeatures { offered, enabled } => {
                 let _ = enabled.send(self.on_negotiate_features(&offered));
             }
             TxAdapterOp::Modes { modes, .. } => {
-                warn!("Peer modes updated: {modes:?}");
+                log::warn!("Peer modes updated: {modes:?}");
                 self.modes.on_peer_modes_changed(&modes.serialize());
             }
             TxAdapterOp::Command { command, response } => {
                 self.on_iphone_command(&command, response);
             }
-            TxAdapterOp::PatchInfo { mut info, patched } => {
-                // TODO reject conn if needed
+            TxAdapterOp::PatchInfo {
+                alt_urls,
+                mut info,
+                patched,
+            } => {
                 self.on_patch_info(&mut info);
-                let _ = patched.send(info);
+                if let Some(urls) = alt_urls
+                    && self.iphone_features.contains(&ControllerFeature::AltScreen)
+                {
+                    let car = self.car_state.clone();
+                    // Keep serving the event socket while the head unit evaluates the URLs.
+                    spawn(async move {
+                        match car.info_for_alt_urls(urls).await {
+                            Ok(updated) => {
+                                info.displays = updated.displays;
+                                info.hid_devices = updated.hid_devices;
+                            }
+                            Err(err) => warn!("Cluster /info: using cached display description: {err}"),
+                        }
+                        info!("CarPlay info returned to iPhone (merged): {info:?}");
+                        let _ = patched.send(info);
+                    })
+                    .detach();
+                } else {
+                    info!("CarPlay info returned to iPhone (merged): {info:?}");
+                    let _ = patched.send(info);
+                }
             }
             TxAdapterOp::SetupAudio {
                 latency,
@@ -435,7 +473,7 @@ impl CarManager {
         let car_features = self.car_state.enabled_features();
         let enabled = negotiate_proxied_features(offered, car_features);
 
-        info!("Controller features enabled by the car: {car_features:?}, offered by iPhone: {offered:?}, enabled: {enabled:?}");
+        log::info!("Controller features enabled by the car: {car_features:?}, offered by iPhone: {offered:?}, enabled: {enabled:?}");
         self.iphone_features = enabled.clone();
         enabled
     }
@@ -465,7 +503,10 @@ impl CarManager {
             // Time-sensitive fields: modes, night_mode (best-effort initial sync)
             // Use cached info; protocol says /info could be called more than once, but that never happens in practice.
             filter_audio_sample_rates(&mut info.audio_formats, &other.audio_formats);
-            let info_clone = info.clone();
+            let mut info_clone = info.clone();
+            info_clone.extended_features.retain(|feature| {
+                *feature != catplay_carplay::msg::ExtendedFeature::EnhancedRequestCarUI || other.extended_features.contains(feature)
+            });
 
             if !self.iphone_features.contains(&ControllerFeature::AltScreen) {
                 // Without altScreen only the main display can be driven. Advertising additional displays (e.g. an instrument cluster)
@@ -497,7 +538,6 @@ impl CarManager {
             }
         };
         *info = info_patched;
-        info!("CarPlay info returned to iPhone (merged): {info:?}");
     }
 
     pub fn on_iphone_command(&mut self, command: &Command, response: oneshot::Sender<RtspResponse>) {
@@ -508,7 +548,11 @@ impl CarManager {
         let car = self.car_state.clone();
 
         let proxy = match command.get_type() {
-            CommandType::DuckAudio | CommandType::UnduckAudio | CommandType::HidSetInputMode | CommandType::RequestUI => true,
+            CommandType::DuckAudio
+            | CommandType::UnduckAudio
+            | CommandType::HidSetInputMode
+            | CommandType::RequestUI
+            | CommandType::SuggestUI => true,
             CommandType::DisableBluetooth => {
                 let command = command.clone();
                 let task = spawn(async move {
@@ -528,7 +572,7 @@ impl CarManager {
         };
 
         if proxy {
-            info!("Proxying iPhone command {command:?}");
+            log::info!("Proxying iPhone command {command:?}");
 
             self.tx_queue.push_back(
                 async move {
@@ -537,7 +581,7 @@ impl CarManager {
 
                     match car.send_command_noresp(&command, TIMEOUT)?.await {
                         Ok(resp) => {
-                            info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
+                            log::info!("Car responded after {:?} with {resp:?}", Instant::now() - start);
                             let _ = response.send(resp);
                             Ok(())
                         }
@@ -552,7 +596,7 @@ impl CarManager {
                 .boxed(),
             );
         } else {
-            if command.get_type() != CommandType::ModesChanged {
+            if !matches!(command.get_type(), CommandType::ModesChanged | CommandType::IApSendMessage) {
                 warn!("Ignored iPhone command type {}", command.get_type());
             }
 
@@ -618,7 +662,8 @@ impl CarManager {
                 | CommandType::RequestUI
                 | CommandType::SetNightMode
                 | CommandType::SetLimitedUI
-                | CommandType::ChangeMapZoomLevel => ProxyType::Proxy,
+                | CommandType::ChangeMapZoomLevel
+                | CommandType::ShowUI => ProxyType::Proxy,
                 // Some cars won't queue more than one HID command at a time, and waiting for iPhone's response
                 // generates too much latency.
                 CommandType::HidSendReport => ProxyType::ProxyFastAck,
@@ -630,7 +675,7 @@ impl CarManager {
 
         match proxy {
             ProxyType::None => {
-                info!("Ignored car command type {cmd_type}");
+                log::info!("Ignored car command type {cmd_type}");
                 cmd.respond_ok();
             }
             ProxyType::Proxy | ProxyType::ProxyFastAck => {
@@ -640,8 +685,7 @@ impl CarManager {
                 }
 
                 let command = cmd.command().clone();
-                let command0 = cmd.command().clone();
-                ainfo!("Proxying car command {:?}", command0.clone());
+                info!("Proxying car command {command:?}");
 
                 let task = CarToIphoneCommandTask::new(phone, cmd, command);
                 peer.car_to_iphone_proxy.push_back(task);

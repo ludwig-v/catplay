@@ -1,7 +1,7 @@
 use catplay_tokio::TcpHelper;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, deadline, mpsc, spawn_fork};
 use futures::{FutureExt, StreamExt};
-use log::{debug, info, trace, warn};
+use log::{debug, trace, warn};
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -259,7 +259,7 @@ impl AirPlayTransmitterImpl {
 
         let guard = Self::create_guard(stream_type, stream_type, self.teardown_queue_tx.clone());
 
-        info!("Audio setup request to send: {setup:?}");
+        log::info!("Audio setup request to send: {setup:?}");
 
         let resp = client.setup(setup).await?;
         let resp = resp
@@ -270,7 +270,7 @@ impl AirPlayTransmitterImpl {
             return Err(RtspError::ProtocolViolationGeneric);
         }
 
-        info!("Audio setup response received: {resp:?}");
+        log::info!("Audio setup response received: {resp:?}");
         // self.feedback_drift.register_stream(resp.stream_connection_id, stream_type, sample_rate);
 
         rtp.finish_tx(
@@ -364,10 +364,11 @@ impl AirPlayTransmitterImpl {
 
         let display_uuid = display.uuid.clone();
         let setup = Setup::new(&[StreamDescriptionScreen::new(id, stream_type, latency, &display_uuid).into()]);
-        let guard = Self::create_guard(sink, stream_type, self.teardown_queue_tx.clone());
+        let mut guard = Self::create_guard(sink, stream_type, self.teardown_queue_tx.clone());
 
-        info!("Sending screen SETUP: {setup:?}");
+        log::info!("Sending screen SETUP: {setup:?}");
         let resp = client.setup(setup).await?;
+        guard.setup_features = resp.enabled_features;
         let resp = resp
             .streams
             .first()
@@ -375,7 +376,7 @@ impl AirPlayTransmitterImpl {
         if resp.stream_type != stream_type {
             return Err(RtspError::ProtocolViolation("invalid SETUP response #2"));
         }
-        info!("Screen setup response received: {resp:?}");
+        log::info!("Screen setup response received: {resp:?}");
 
         let mut video_ip = self.streams.peer_ip;
         video_ip.set_port(resp.data_port);
@@ -390,7 +391,7 @@ impl AirPlayTransmitterImpl {
     }
 
     fn handle_feedback_payload(&mut self, payload: FeedbackPayload) {
-        warn!("Stream feedback: {payload:?}");
+        log::warn!("Stream feedback: {payload:?}");
     }
 
     async fn send_feedback(&mut self) -> Result<(), AirPlayTransmitterSessionError> {

@@ -205,6 +205,10 @@ pub trait AirPlayReceiverSink: AsyncShutdownDyn + EventReconcilerDyn<Error = Rts
     /// Important keys: `bluetooth_ids`, `model`, `manufacturer`, `hardware_revision`, `firmware_revision`, `audio_latencies`.
     async fn on_info(&mut self, info: &mut InfoMessageResponse) {}
 
+    async fn on_info_request(&mut self, _query: crate::msg::InfoMessage, info: &mut InfoMessageResponse) {
+        self.on_info(info).await;
+    }
+
     /// Open audio sink for PCM-decoded audio (for example, ALSA).
     ///
     /// In case of `MainAudio`/`MainHighAudio` any conflicting audio sources, like HU's radio stream, should be closed before this function returns.

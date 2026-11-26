@@ -523,11 +523,11 @@ impl AirPlayReceiver {
     async fn respond_info(&mut self, req: &RtspRequest, resp: &mut RtspResponse) -> RtspResult<()> {
         let bon = Self::bonjour(self.profile, self.homekit.clone(), self.mac_addr);
 
-        if let Ok(info) = req.get_plist::<InfoMessage>()
-            && info
-                .qualifier
-                .as_ref()
-                .is_some_and(|q| q.iter().any(|v| v == "txtAirPlay"))
+        let query = req.get_plist::<InfoMessage>().unwrap_or_default();
+        if query
+            .qualifier
+            .as_ref()
+            .is_some_and(|q| q.iter().any(|v| v == "txtAirPlay"))
         {
             return resp.set_plist(InfoMessageTxtAirPlayResponse {
                 txt_airplay: bon.to_rtsp_info_string().into(),
@@ -566,7 +566,7 @@ impl AirPlayReceiver {
 
         Self::setup_audio_defaults(&mut r);
 
-        self.sink.on_info(&mut r).await;
+        self.sink.on_info_request(query, &mut r).await;
         self.modes = AirPlayModeState::new(&r.modes);
 
         if self.features.contains(AirPlayFeature::CAR) && Self::CARPLAY_FORCE_HEVC {
@@ -587,7 +587,9 @@ impl AirPlayReceiver {
 
         let mut streams_resp = SetupResponse::default();
         for stream in data.streams {
-            let sdr = self.setup_stream(stream).await?;
+            let sdr = self
+                .setup_stream(stream, &mut streams_resp.enabled_features)
+                .await?;
             streams_resp.streams.push(sdr);
         }
 
@@ -626,7 +628,11 @@ impl AirPlayReceiver {
         Ok(())
     }
 
-    async fn setup_screen(&mut self, stream: StreamDescriptionScreen) -> RtspResult<StreamDescriptionResponse> {
+    async fn setup_screen(
+        &mut self,
+        stream: StreamDescriptionScreen,
+        setup_features: &mut Option<Vec<ControllerFeature>>,
+    ) -> RtspResult<StreamDescriptionResponse> {
         let stream_type = stream.stream_type;
         let existing = match stream_type {
             StreamType::Screen => &self.streams.screen,
@@ -672,6 +678,10 @@ impl AirPlayReceiver {
 
         let mut bind_ip = self.bind_ip;
         bind_ip.set_port(0);
+
+        if let Some(features) = screen_sink.take_setup_features() {
+            *setup_features = Some(features);
+        }
 
         let recv = ScreenReceiverSession::new(
             self.stream_encryption,
@@ -800,11 +810,15 @@ impl AirPlayReceiver {
         Ok(resp)
     }
 
-    async fn setup_stream(&mut self, stream: StreamDescription) -> RtspResult<StreamDescriptionResponse> {
+    async fn setup_stream(
+        &mut self,
+        stream: StreamDescription,
+        setup_features: &mut Option<Vec<ControllerFeature>>,
+    ) -> RtspResult<StreamDescriptionResponse> {
         match stream {
             StreamDescription::AudioLegacy(v) => self.setup_audio(v.as_modern()).await,
             StreamDescription::Audio(v) => self.setup_audio(v).await,
-            StreamDescription::Screen(v) => self.setup_screen(v).await,
+            StreamDescription::Screen(v) => self.setup_screen(v, setup_features).await,
             _ => Err(RtspError::Code(HttpStatus::NotAcceptable)),
         }
     }
@@ -928,7 +942,7 @@ impl AirPlayReceiver {
         // Never enable a feature that the device did not offer
         let mut enabled_features = self.sink.negotiate_features(&data.features).await;
         enabled_features.retain(|feature| data.features.contains(feature));
-        info!("Enabled controller features: {enabled_features:?}");
+        log::info!("Enabled controller features: {enabled_features:?}");
 
         let mut r = InitialSetupResponse {
             event_port: events.unwrap_or(0),
@@ -988,7 +1002,7 @@ impl AirPlayReceiver {
                 Ok(())
             }
             Ok(v) => {
-                warn!("Received command: {v:?}");
+                log::warn!("Received command: {v:?}");
                 let next = self.handle_command(v).await?;
                 *resp = next;
                 resp.cseq = req.cseq; // User does not have to know the correct CSeq so we have to correct it
@@ -998,9 +1012,10 @@ impl AirPlayReceiver {
     }
 
     async fn handle_command(&mut self, cmd: Command) -> RtspResult<RtspResponse> {
-        self.sink.on_command_raw(&cmd).await?;
+        let response = self.sink.on_command_raw(&cmd).await?;
 
         match cmd {
+            Command::SuggestUI(_) => Ok(response),
             Command::ModesChanged(v) => {
                 let _old_modes = self.modes;
                 self.modes.feed(&v.0);
@@ -1008,7 +1023,7 @@ impl AirPlayReceiver {
                 // Call on_modes even if modes are unchanged.
                 // Looks like iPhone likes asserting modes again in certain situations
                 // to be more resilent to racy OEM implementations.
-                warn!("Received updated modes: {:?}", self.modes);
+                log::warn!("Received updated modes: {:?}", self.modes);
                 self.sink.on_modes(&self.modes).await;
 
                 Ok(RtspResponse::new(None, HttpStatus::Ok))

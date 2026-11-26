@@ -8,7 +8,9 @@ use serde::Deserialize;
 
 plist_struct! {
     pub struct InfoMessage {
-       pub qualifier: Option<Vec<String>>
+       pub qualifier: Option<Vec<String>>,
+       #[serde(rename = "altScreenURLs")]
+       pub alt_screen_urls: Option<Vec<String>>
     }
 }
 
@@ -156,6 +158,7 @@ plist_struct! {
         /// Index into `view_areas` of the view area that is active when the session starts.
         pub initial_view_area: Option<u64>,
         pub view_areas: Option<Vec<ViewArea>>,
+        pub adjacent_view_areas: Option<Vec<catplay_plist::Value>>,
         /// Set when the display has more than one view area to switch between.
         pub view_area_transition_control: Option<FlexBool>,
         pub corner_masks: Option<FlexBool>,
@@ -386,6 +389,7 @@ mod display_tests {
             ("uuid", "b7e6c5a0-2222-4000-8000-000000000002".into()),
             ("initialURL", "maps:/car/instrumentcluster".into()),
             ("type", Value::from(111u64)),
+            ("adjacentViewAreas", Value::Array(vec![])),
             ("viewAreas", view_areas),
         ]));
 

@@ -44,6 +44,16 @@ pub struct AirPlayTransmitterProxy {
 pub type AirPlayTransmitterProxyRef = Arc<AirPlayTransmitterProxy>;
 
 impl AirPlayTransmitterProxy {
+    pub async fn info_for_alt_urls(&self, urls: Vec<String>) -> RtspResult<InfoMessageResponse> {
+        let query = crate::msg::InfoMessage {
+            alt_screen_urls: Some(urls),
+            ..Default::default()
+        };
+        self.raw_client
+            .query_info(query, Duration::from_millis(900))
+            .await
+    }
+
     pub fn new(mut transmitter: AirPlayTransmitterImpl) -> AirPlayTransmitterProxyRef {
         let streams = transmitter.raw_streams();
         let raw_client = streams.client.clone().unwrap();

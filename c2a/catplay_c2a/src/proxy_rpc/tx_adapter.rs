@@ -28,6 +28,8 @@ pub enum TxAdapterOp {
         channel: mpsc::UnboundedReceiver<ScreenProxyOp>,
     },
     AltScreenChannel {
+        setup_features: oneshot::Sender<Option<Vec<ControllerFeature>>>,
+        latency: Duration,
         channel: mpsc::UnboundedReceiver<ScreenProxyOp>,
         uuid: Option<String>,
     },
@@ -44,6 +46,7 @@ pub enum TxAdapterOp {
         response: oneshot::Sender<RtspResponse>,
     },
     PatchInfo {
+        alt_urls: Option<Vec<String>>,
         info: InfoMessageResponse,
         patched: oneshot::Sender<InfoMessageResponse>,
     },
@@ -124,9 +127,10 @@ impl TxAdapter {
         Ok(())
     }
 
-    pub async fn proxy_info(&mut self, info: &mut InfoMessageResponse) {
+    pub async fn proxy_info(&mut self, alt_urls: Option<Vec<String>>, info: &mut InfoMessageResponse) {
         let os = oneshot::channel();
         let _ = self.car.unbounded_send(TxAdapterOp::PatchInfo {
+            alt_urls,
             info: info.clone(),
             patched: os.0,
         });
@@ -149,13 +153,28 @@ impl TxAdapter {
         Ok(Box::new(screen.0))
     }
 
-    pub async fn proxy_alt_screen(&mut self, _latency: Duration, uuid: Option<String>) -> RtspResult<ScreenReceiverSinkBox> {
-        let screen = ScreenProxy::new(self.handle.clone().expect("handle missing"));
-        let channel = screen.1;
-        let _ = self
-            .car
-            .unbounded_send(TxAdapterOp::AltScreenChannel { channel, uuid });
-        Ok(Box::new(screen.0))
+    pub async fn proxy_alt_screen(&mut self, latency: Duration, uuid: Option<String>) -> RtspResult<ScreenReceiverSinkBox> {
+        let (mut screen, channel) = ScreenProxy::new_alt(self.handle.clone().expect("handle missing"));
+        let (setup_features, reply) = oneshot::channel();
+        self.car
+            .unbounded_send(TxAdapterOp::AltScreenChannel {
+                channel,
+                latency,
+                uuid,
+                setup_features,
+            })
+            .map_err(|_| RtspError::Closed)?;
+        // Some displays wait for the wireless side before completing SETUP. In
+        // that case retain the asynchronous startup and omit unconfirmed fields.
+        match tokio::time::timeout(Duration::from_millis(300), reply).await {
+            Ok(Ok(features)) => {
+                log::debug!("Cluster SETUP: USB enabledFeatures passed to iPhone: {features:?}");
+                screen.setup_features = features;
+            }
+            Ok(Err(_)) => return Err(RtspError::Closed),
+            Err(_) => log::debug!("Cluster SETUP: USB reply pending, continuing asynchronous setup"),
+        }
+        Ok(Box::new(screen))
     }
 
     pub async fn proxy_features(&mut self, offered: &[ControllerFeature]) -> Vec<ControllerFeature> {

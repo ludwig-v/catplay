@@ -19,6 +19,8 @@ pub enum CommandType {
     HidSetInputMode,
     RequestSiri,
     RequestUI,
+    ShowUI,
+    SuggestUI,
     SetNightMode,
     SetLimitedUI,
     IApSendMessage,
@@ -62,6 +64,8 @@ impl FromStr for CommandType {
             "hidSetInputMode" => CommandType::HidSetInputMode,
             "requestSiri" => CommandType::RequestSiri,
             "requestUI" => CommandType::RequestUI,
+            "showUI" => CommandType::ShowUI,
+            "suggestUI" => CommandType::SuggestUI,
             "setNightMode" => CommandType::SetNightMode,
             "setLimitedUI" => CommandType::SetLimitedUI,
             "iAPSendMessage" => CommandType::IApSendMessage,
@@ -86,6 +90,8 @@ impl AsRef<str> for CommandType {
             CommandType::HidSetInputMode => "hidSetInputMode",
             CommandType::RequestSiri => "requestSiri",
             CommandType::RequestUI => "requestUI",
+            CommandType::ShowUI => "showUI",
+            CommandType::SuggestUI => "suggestUI",
             CommandType::SetNightMode => "setNightMode",
             CommandType::SetLimitedUI => "setLimitedUI",
             CommandType::IApSendMessage => "iAPSendMessage",
@@ -101,13 +107,15 @@ impl CommandType {
             | CommandType::UnduckAudio
             | CommandType::DisableBluetooth
             | CommandType::ModesChanged
-            | CommandType::HidSetInputMode => CommandDirection::FromDevice,
+            | CommandType::HidSetInputMode
+            | CommandType::SuggestUI => CommandDirection::FromDevice,
 
             CommandType::ChangeModes
             | CommandType::ForceKeyFrame
             | CommandType::HidSendReport
             | CommandType::RequestSiri
             | CommandType::RequestUI
+            | CommandType::ShowUI
             | CommandType::SetNightMode
             | CommandType::SetLimitedUI
             | CommandType::ChangeMapZoomLevel => CommandDirection::FromAccessory,

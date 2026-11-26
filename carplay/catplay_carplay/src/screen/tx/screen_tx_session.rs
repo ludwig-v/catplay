@@ -14,12 +14,15 @@ use crate::{
     clock::MediaClockBox,
     rtsp_frame::{RtspError, RtspResult},
     screen::{
-        ScreenFrame, ScreenFrameCodec, ScreenFrameCodecFlags, ScreenOpCode, ScreenSenderStats, tx::screen_tx_proxy::ScreenTransmitProxy,
+        ScreenFrame, ScreenFrameCodec, ScreenFrameCodecFlags, ScreenOpCode, ScreenRelayRecord, ScreenSenderStats,
+        tx::screen_tx_proxy::ScreenTransmitProxy,
     },
     video::{AvccConfigExtended, EncodedVideoFrame},
 };
 
 pub enum ScreenTransmitOp {
+    Relay(ScreenRelayRecord),
+    Clear(ScreenFrame),
     Configure(AvccConfigExtended),
     Frame(EncodedVideoFrame),
     TransmitterDropped,
@@ -27,7 +30,10 @@ pub enum ScreenTransmitOp {
 
 impl ScreenTransmitOp {
     pub fn is_frame(&self) -> bool {
-        matches!(self, ScreenTransmitOp::Frame(_))
+        matches!(
+            self,
+            ScreenTransmitOp::Frame(_) | ScreenTransmitOp::Relay(ScreenRelayRecord::Video { .. })
+        )
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -52,6 +58,7 @@ pub struct ScreenTransmitSession {
 
     pending_ops: Arc<Mutex<VecDeque<ScreenTransmitOp>>>,
     nal_size_len: usize,
+    reported_relay_frame: bool,
     frames_since_keepalive: u32,
     bytes_since_keepalive: u64,
     queued_frames_sum: u64,
@@ -99,6 +106,7 @@ impl ScreenTransmitSession {
             last_keepalive: Instant::now(),
             keep_alive_send_stats_as_body,
             nal_size_len: 4,
+            reported_relay_frame: false,
             frames_since_keepalive: 0,
             bytes_since_keepalive: 0,
             queued_frames_sum: 0,
@@ -174,25 +182,44 @@ impl TcpSession for ScreenTransmitSession {
         }
 
         while let Some(elem) = ops.pop_front() {
-            match elem {
+            let first_relay = !self.reported_relay_frame && matches!(&elem, ScreenTransmitOp::Relay(ScreenRelayRecord::Video { .. }));
+            let screen_frame = match elem {
+                ScreenTransmitOp::Relay(record) => {
+                    let frame = record.for_transmit(self.clock.as_ref());
+                    if frame.header.opcode == ScreenOpCode::VideoConfig {
+                        sink.write(frame)?;
+                        self.notify_frame_consumed.notify();
+                        continue;
+                    }
+                    frame
+                }
+                ScreenTransmitOp::Clear(frame) => {
+                    sink.write(frame)?;
+                    continue;
+                }
                 ScreenTransmitOp::Configure(config) => {
                     debug!("Writing AVCC config now");
                     self.nal_size_len = config.avcc.nal_size_len;
                     sink.write(ScreenFrame::config(&config))?;
+                    continue;
                 }
                 ScreenTransmitOp::Frame(frame) => {
                     debug!("Flushing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());
-                    let screen_frame = ScreenFrame::video_proxied(frame, self.nal_size_len, self.clock.as_ref())
-                        .map_err(|e| RtspError::UnexpectedState(format!("unexpected failure during NAL serialization: {e:?}")))?;
-                    if self.keep_alive_send_stats_as_body {
-                        self.frames_since_keepalive += 1;
-                        self.bytes_since_keepalive += screen_frame.data.len() as u64;
-                    }
-                    sink.write_composite(screen_frame)?;
-                    self.notify_frame_consumed.notify();
+                    ScreenFrame::video_proxied(frame, self.nal_size_len, self.clock.as_ref())
+                        .map_err(|e| RtspError::UnexpectedState(format!("unexpected failure during NAL serialization: {e:?}")))?
                 }
-                _ => {}
+                ScreenTransmitOp::TransmitterDropped => continue,
+            };
+            if self.keep_alive_send_stats_as_body {
+                self.frames_since_keepalive += 1;
+                self.bytes_since_keepalive += screen_frame.data.len() as u64;
             }
+            sink.write_composite(screen_frame)?;
+            if first_relay {
+                self.reported_relay_frame = true;
+                log::info!("Cluster video: first video frame queued to USB TCP stream");
+            }
+            self.notify_frame_consumed.notify();
         }
         drop(ops);
 

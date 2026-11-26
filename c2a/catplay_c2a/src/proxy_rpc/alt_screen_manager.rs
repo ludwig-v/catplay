@@ -1,120 +1,79 @@
 use super::proxy_screen::ScreenProxyOp;
 use catplay_carplay::{
     carplay_tx::TeardownGuard,
-    screen::tx::{ScreenTransmitError, ScreenTransmitProxy, ScreenTransmitSink},
-    video::EncodedVideoFrame,
+    screen::{ScreenRelayRecord, tx::ScreenTransmitProxy},
 };
 use catplay_util::{EventSleeper, EventToken, event_select, mpsc, oneshot};
-use log::{debug, error, info, warn};
-use std::time::{Duration, Instant};
+use log::{info, warn};
 
-/// Proxies the alt screen stream (for example, an instrument cluster) from the iPhone to the car.
-///
-/// Unlike the main screen, the alt screen is not arbitrated using modes and never shows an overlay. The stream towards the car is setup
-/// when the iPhone sets up its alt screen stream, and torn down when the iPhone tears it down (or disconnects).
 #[derive(Default)]
 pub struct AltScreenManager {
     iphone_screen_rx: Option<mpsc::UnboundedReceiver<ScreenProxyOp>>,
-    /// UUID of the display the alt screen stream is meant for, used to request keyframes for this display only.
-    uuid: Option<String>,
     car_screen: Option<TeardownGuard<ScreenTransmitProxy>>,
     pending_setup: Option<oneshot::Receiver<TeardownGuard<ScreenTransmitProxy>>>,
-    /// Last iPhone keyframe received while the car SETUP was pending, so the car stream does not start with delta frames only.
-    pending_keyframe: Option<EncodedVideoFrame>,
+    // The receiver waits for each ack. Holding the first record here during SETUP
+    // preserves config, ClearScreen and IDR order without buffering a stream.
+    pending_record: Option<(ScreenRelayRecord, oneshot::Sender<()>)>,
 }
 
 impl AltScreenManager {
-    /// Start proxying a new iPhone alt screen stream, which completes once the car SETUP (see [Self::set_pending_setup]) completes.
-    ///
-    /// Returns the previous car stream, if any, which should be torn down.
-    pub fn set_iphone_screen(
-        &mut self,
-        channel: mpsc::UnboundedReceiver<ScreenProxyOp>,
-        uuid: Option<String>,
-    ) -> Option<TeardownGuard<ScreenTransmitProxy>> {
-        self.iphone_screen_rx.replace(channel);
-        self.uuid = uuid;
-        self.pending_keyframe.take();
-        self.car_screen.take()
+    pub fn set_iphone_screen(&mut self, channel: mpsc::UnboundedReceiver<ScreenProxyOp>) -> Option<TeardownGuard<ScreenTransmitProxy>> {
+        let previous = self.reset();
+        self.iphone_screen_rx = Some(channel);
+        previous
     }
 
-    pub fn set_pending_setup(&mut self, pending_setup: oneshot::Receiver<TeardownGuard<ScreenTransmitProxy>>) {
-        self.pending_setup.replace(pending_setup);
+    pub fn set_pending_setup(&mut self, pending: oneshot::Receiver<TeardownGuard<ScreenTransmitProxy>>) {
+        self.pending_setup = Some(pending);
     }
 
-    /// Stop proxying, for example because the iPhone has disconnected.
-    ///
-    /// Returns the car stream, if any, which should be torn down.
     pub fn reset(&mut self) -> Option<TeardownGuard<ScreenTransmitProxy>> {
-        self.iphone_screen_rx.take();
-        self.uuid.take();
-        self.pending_setup.take();
-        self.pending_keyframe.take();
+        self.iphone_screen_rx = None;
+        self.pending_setup = None;
+        self.pending_record = None;
         self.car_screen.take()
     }
 
-    /// Returns a car stream that is no longer needed, if any, which should be torn down.
     pub async fn reconcile(&mut self) -> Option<TeardownGuard<ScreenTransmitProxy>> {
-        if let Some(os) = self.pending_setup.as_mut()
-            && let Some(result) = os.take()
+        if let Some(pending) = self.pending_setup.as_mut()
+            && let Some(result) = pending.take()
         {
-            self.pending_setup.take();
-
+            self.pending_setup = None;
             match result {
-                Ok(mut screen) if self.iphone_screen_rx.is_some() => {
+                Ok(screen) if self.iphone_screen_rx.is_some() => {
+                    self.car_screen = Some(screen);
                     info!("Alt screen is ready to receive iPhone frames");
-
-                    if let Some(mut keyframe) = self.pending_keyframe.take() {
-                        warn!("Repeating iPhone alt screen keyframe received during SETUP");
-                        keyframe.pts = (Instant::now() + Duration::from_millis(75)).into();
-
-                        if let Err((err, _frame)) = screen.push_frame(keyframe).await {
-                            warn!("Sink rejected iPhone alt screen keyframe?: {err}");
-                        }
-                    }
-
-                    self.car_screen.replace(screen);
                 }
-                Ok(screen) => {
-                    // The iPhone has torn down its alt screen while the car SETUP was pending.
-                    return Some(screen);
+                Ok(screen) => return Some(screen),
+                Err(_) => {
+                    self.pending_record = None;
+                    log::error!("Alt screen SETUP did not complete, dropping iPhone alt screen frames");
                 }
-                Err(_) => error!("Alt screen SETUP did not complete, dropping iPhone alt screen frames"),
             }
         }
 
-        let op = self.iphone_screen_rx.as_mut().and_then(|rx| rx.take())?;
-
-        match op {
-            ScreenProxyOp::IphoneFrame { frame, handle, consumed } => {
-                match self.car_screen.as_mut() {
-                    None if frame.is_known_keyframe() => {
-                        debug!("Holding iPhone alt screen keyframe until car alt screen is ready");
-                        self.pending_keyframe.replace(frame);
-                    }
-                    None => debug!("Dropping iPhone alt screen frame, no car alt screen (yet)"),
-                    Some(car_screen) => match car_screen.push_frame(frame).await {
-                        Err((ScreenTransmitError::NeedsKeyframe, _frame)) => {
-                            warn!("Dropping iPhone alt screen delta frame, requesting a keyframe ASAP");
-                            match self.uuid.as_deref() {
-                                Some(uuid) => handle.request_display_keyframe(uuid),
-                                None => warn!("Cannot request alt screen keyframe without display UUID"),
-                            }
-                        }
-                        Err((err, _frame)) => warn!("Sink rejected iPhone alt screen frame?: {err}"),
-                        Ok(()) => {}
-                    },
-                }
-                let _ = consumed.send(());
-            }
-            ScreenProxyOp::IphoneStreamFinish => {
+        match self.iphone_screen_rx.as_mut().and_then(|rx| rx.take()) {
+            Some(ScreenProxyOp::IphoneRelay { record, consumed }) => self.pending_record = Some((record, consumed)),
+            Some(ScreenProxyOp::IphoneStreamFinish) => {
                 info!("iPhone has finished its alt screen stream");
-                self.iphone_screen_rx.take();
+                self.iphone_screen_rx = None;
+                self.pending_record = None;
                 return self.car_screen.take();
             }
             _ => {}
         }
 
+        if self.pending_setup.is_none()
+            && let Some((record, consumed)) = self.pending_record.take()
+            && let Some(screen) = self.car_screen.as_mut()
+        {
+            match screen.push_relay(record).await {
+                Ok(()) => {
+                    let _ = consumed.send(());
+                }
+                Err(err) => warn!("Cluster video: USB relay closed: {err}"),
+            }
+        }
         None
     }
 }
@@ -135,7 +94,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    const UUID: &str = "b7e6c5a0-2222-4000-8000-000000000002";
+    use std::time::Duration;
 
     /// Car stream that sets `torn_down` once it is dropped, which is what triggers the TEARDOWN towards the car.
     fn car_screen(torn_down: &Arc<AtomicBool>) -> TeardownGuard<ScreenTransmitProxy> {
@@ -166,11 +125,7 @@ mod tests {
         let (iphone_tx, iphone_rx) = mpsc::unbounded();
         let (setup_tx, setup_rx) = oneshot::channel();
 
-        assert!(
-            manager
-                .set_iphone_screen(iphone_rx, Some(UUID.into()))
-                .is_none()
-        );
+        assert!(manager.set_iphone_screen(iphone_rx).is_none());
         manager.set_pending_setup(setup_rx);
 
         let _ = setup_tx.send(car_screen(&torn_down));
@@ -190,7 +145,7 @@ mod tests {
         let (iphone_tx, iphone_rx) = mpsc::unbounded();
         let (setup_tx, setup_rx) = oneshot::channel();
 
-        manager.set_iphone_screen(iphone_rx, Some(UUID.into()));
+        manager.set_iphone_screen(iphone_rx);
         manager.set_pending_setup(setup_rx);
 
         // The iPhone tears down its alt screen before the car SETUP has completed.
@@ -209,7 +164,7 @@ mod tests {
         let (iphone_tx, iphone_rx) = mpsc::unbounded();
         let (setup_tx, setup_rx) = oneshot::channel::<TeardownGuard<ScreenTransmitProxy>>();
 
-        manager.set_iphone_screen(iphone_rx, Some(UUID.into()));
+        manager.set_iphone_screen(iphone_rx);
         manager.set_pending_setup(setup_rx);
 
         // The car manager drops the sender when the car SETUP fails.
@@ -227,17 +182,13 @@ mod tests {
         let (_iphone_tx, iphone_rx) = mpsc::unbounded();
         let (setup_tx, setup_rx) = oneshot::channel();
 
-        manager.set_iphone_screen(iphone_rx, Some(UUID.into()));
+        manager.set_iphone_screen(iphone_rx);
         manager.set_pending_setup(setup_rx);
         let _ = setup_tx.send(car_screen(&torn_down));
         assert!(step(&mut manager).is_none());
 
         let (_iphone_tx, iphone_rx) = mpsc::unbounded();
-        assert!(
-            manager
-                .set_iphone_screen(iphone_rx, Some(UUID.into()))
-                .is_some()
-        );
+        assert!(manager.set_iphone_screen(iphone_rx).is_some());
     }
 
     #[test]
@@ -247,7 +198,7 @@ mod tests {
         let (_iphone_tx, iphone_rx) = mpsc::unbounded();
         let (setup_tx, setup_rx) = oneshot::channel();
 
-        manager.set_iphone_screen(iphone_rx, Some(UUID.into()));
+        manager.set_iphone_screen(iphone_rx);
         manager.set_pending_setup(setup_rx);
         let _ = setup_tx.send(car_screen(&torn_down));
         assert!(step(&mut manager).is_none());

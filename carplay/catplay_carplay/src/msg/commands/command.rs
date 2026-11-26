@@ -29,6 +29,9 @@ pub enum Command {
     HidSetInputMode(CommandHidSetInputMode),
     RequestSiri(CommandRequestSiri),
     RequestUI(CommandRequestUI),
+    // Display selection is end-to-end. Retain the full plist, including per-display options.
+    ShowUI(Dictionary),
+    SuggestUI(Dictionary),
     SetNightMode(CommandSetNightMode),
     SetLimitedUI(CommandSetLimitedUI),
     ChangeMapZoomLevel(CommandChangeMapZoomLevel),
@@ -49,6 +52,8 @@ impl Command {
             Command::HidSetInputMode(_) => CommandType::HidSetInputMode,
             Command::RequestSiri(_) => CommandType::RequestSiri,
             Command::RequestUI(_) => CommandType::RequestUI,
+            Command::ShowUI(_) => CommandType::ShowUI,
+            Command::SuggestUI(_) => CommandType::SuggestUI,
             Command::SetNightMode(_) => CommandType::SetNightMode,
             Command::SetLimitedUI(_) => CommandType::SetLimitedUI,
             Command::ChangeMapZoomLevel(_) => CommandType::ChangeMapZoomLevel,
@@ -120,6 +125,7 @@ impl Serialize for Command {
             Command::HidSetInputMode(data) => map.serialize_entry("params", data)?,
             Command::RequestSiri(data) => map.serialize_entry("params", data)?,
             Command::RequestUI(data) => map.serialize_entry("params", data)?,
+            Command::ShowUI(data) | Command::SuggestUI(data) => map.serialize_entry("params", data)?,
             Command::SetNightMode(data) => map.serialize_entry("params", data)?,
             Command::SetLimitedUI(data) => map.serialize_entry("params", data)?,
             Command::ChangeMapZoomLevel(data) => map.serialize_entry("params", data)?,
@@ -159,6 +165,8 @@ impl<'de> Deserialize<'de> for Command {
             CommandType::HidSetInputMode => from_value(&from_nested(&mut map)?).map(Command::HidSetInputMode),
             CommandType::RequestSiri => from_value(&from_nested(&mut map)?).map(Command::RequestSiri),
             CommandType::RequestUI => from_value(&from_nested(&mut map)?).map(Command::RequestUI),
+            CommandType::ShowUI => from_value(&from_nested(&mut map)?).map(Command::ShowUI),
+            CommandType::SuggestUI => from_value(&from_nested(&mut map)?).map(Command::SuggestUI),
             CommandType::SetNightMode => from_value(&from_nested(&mut map)?).map(Command::SetNightMode),
             CommandType::SetLimitedUI => from_value(&from_nested(&mut map)?).map(Command::SetLimitedUI),
             CommandType::ChangeMapZoomLevel => from_value(&from_nested(&mut map)?).map(Command::ChangeMapZoomLevel),
@@ -261,6 +269,30 @@ mod tests {
                     url: expected_url.map(str::to_owned),
                 })
             );
+        }
+    }
+
+    #[test]
+    fn cluster_ui_commands_round_trip_the_entire_payload() {
+        let mut show = Dictionary::new();
+        show.insert("uuid".into(), "0BD5B11B-AA94-45F6-A8FF-08F2DCE0310D".into());
+        show.insert(
+            "url".into(),
+            "maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topaligned".into(),
+        );
+        let mut suggest = Dictionary::new();
+        suggest.insert("urls".into(), Value::Array(vec![]));
+        for (name, params) in [("showUI", show), ("suggestUI", suggest)] {
+            let mut message = Dictionary::new();
+            message.insert("type".into(), name.into());
+            message.insert("params".into(), params.into());
+            let mut payload = Vec::new();
+            to_writer_binary(&mut payload, &message).unwrap();
+            let mut codec = catplay_plist::CachingSerializer::default();
+            let command = Command::deserialize_caching(&payload, &mut codec).unwrap();
+            assert_eq!(command.get_type().as_str(), name);
+            let bytes = command.serialize_caching(&mut codec).unwrap();
+            assert_eq!(from_bytes::<Value>(&bytes).unwrap(), Value::Dictionary(message));
         }
     }
 

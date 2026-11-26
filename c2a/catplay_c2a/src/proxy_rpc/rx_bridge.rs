@@ -140,12 +140,12 @@ impl AirPlayReceiverSink for CarPlayRxSession {
         )))
     }
 
-    async fn on_info(&mut self, info: &mut InfoMessageResponse) {
+    async fn on_info_request(&mut self, query: catplay_carplay::msg::InfoMessage, info: &mut InfoMessageResponse) {
         if self.reject {
             return;
         }
 
-        self.tx().proxy_info(info).await
+        self.tx().proxy_info(query.alt_screen_urls, info).await
     }
 
     async fn on_initial_setup(&mut self) -> RtspResult<()> {

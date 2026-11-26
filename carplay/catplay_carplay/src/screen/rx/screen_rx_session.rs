@@ -21,6 +21,7 @@ pub struct ScreenReceiverSession {
     sink: ScreenReceiverSinkBox,
     video_latency: Duration,
     config: Option<AvccConfigExtended>,
+    relay_state: crate::screen::ScreenRelayState,
     prev_frame: Option<Instant>,
     start: Instant,
     negative_ahead_frames: u32,
@@ -43,6 +44,7 @@ impl ScreenReceiverSession {
             video_latency,
             sink,
             clock,
+            relay_state: Default::default(),
             prev_frame: None,
             start: Instant::now(),
             negative_ahead_frames: 0,
@@ -69,6 +71,16 @@ impl TcpSession for ScreenReceiverSession {
     async fn on_msg(&mut self, _sink: &mut dyn TcpSink<Self>, msg: CItem<Self::Codec>) -> RtspResult<()> {
         debug!("Received screen frame: {:?} {:?}", msg.header, msg.flags());
 
+        if matches!(msg.header.opcode, ScreenOpCode::VideoConfig | ScreenOpCode::VideoFrame)
+            && let Some(sink) = self.sink.relay_sink()
+        {
+            let record = self
+                .relay_state
+                .receive(msg, self.clock.as_ref())
+                .ok_or(RtspError::ProtocolViolation("received relayed video before its configuration"))?;
+            return sink.relay(record).await;
+        }
+
         match msg.header.opcode {
             ScreenOpCode::VideoFrame => {
                 let Some(config) = self.config.as_ref() else {
@@ -77,7 +89,7 @@ impl TcpSession for ScreenReceiverSession {
 
                 let _respect_timestamps = config.respect_timestamps;
 
-                if !self.clock.is_synchronized() {
+                if self.prev_frame.is_none() && !self.clock.is_synchronized() {
                     warn!("Received video frame before media clock was synchronized! Using pts = Instant::now()");
                 }
 
@@ -111,7 +123,7 @@ impl TcpSession for ScreenReceiverSession {
                 let recv_delta = match self.prev_frame {
                     None => {
                         let first_frame_took = now.saturating_duration_since(self.start);
-                        warn!("Received first video frame after {first_frame_took:?}");
+                        log::warn!("Received first video frame after {first_frame_took:?}");
                         None
                     }
                     Some(v) => Some(now.saturating_duration_since(v)),
@@ -120,7 +132,7 @@ impl TcpSession for ScreenReceiverSession {
                 debug!("Decoded video frame pts={pts_decoded} recv_delta={recv_delta:?}");
 
                 if frame.is_known_keyframe() {
-                    warn!("Received keyframe");
+                    log::warn!("Received keyframe");
                 }
 
                 self.prev_frame.replace(now);
@@ -129,8 +141,7 @@ impl TcpSession for ScreenReceiverSession {
 
             ScreenOpCode::VideoConfig => {
                 if msg.flags().contains(ScreenFlag::ClearScreen) {
-                    warn!("Ignoring ScreenFlag::ClearScreen");
-                    return Ok(());
+                    return self.sink.clear_screen(msg).await;
                 }
                 let config = msg.config_decode(self.video_latency);
                 let Some(config) = config else {

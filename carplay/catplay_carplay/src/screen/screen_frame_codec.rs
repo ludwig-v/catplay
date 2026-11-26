@@ -1203,6 +1203,10 @@ mod tests {
             width: 800,
             height: 480,
             respect_timestamps: false,
+            view_area: [
+                Value64::from_f32(100.0, 21.0).serialize(),
+                Value64::from_f32(600.0, 280.0).serialize(),
+            ],
         };
 
         let mut encoded = BytesMut::new();
