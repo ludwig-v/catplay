@@ -31,7 +31,7 @@ pub enum CommandType {
     // hidSetReport
     // updateDisplayPanels
     // updateVocoderInfo
-    // updateViewArea
+    UpdateViewArea,
     // changeUIContext
     // uiAppearanceUpdate
     // mapAppearanceUpdate
@@ -64,6 +64,7 @@ impl FromStr for CommandType {
             "hidSetInputMode" => CommandType::HidSetInputMode,
             "requestSiri" => CommandType::RequestSiri,
             "requestUI" => CommandType::RequestUI,
+            "updateViewArea" => CommandType::UpdateViewArea,
             "showUI" => CommandType::ShowUI,
             "suggestUI" => CommandType::SuggestUI,
             "setNightMode" => CommandType::SetNightMode,
@@ -90,6 +91,7 @@ impl AsRef<str> for CommandType {
             CommandType::HidSetInputMode => "hidSetInputMode",
             CommandType::RequestSiri => "requestSiri",
             CommandType::RequestUI => "requestUI",
+            CommandType::UpdateViewArea => "updateViewArea",
             CommandType::ShowUI => "showUI",
             CommandType::SuggestUI => "suggestUI",
             CommandType::SetNightMode => "setNightMode",
@@ -115,6 +117,7 @@ impl CommandType {
             | CommandType::HidSendReport
             | CommandType::RequestSiri
             | CommandType::RequestUI
+            | CommandType::UpdateViewArea
             | CommandType::ShowUI
             | CommandType::SetNightMode
             | CommandType::SetLimitedUI

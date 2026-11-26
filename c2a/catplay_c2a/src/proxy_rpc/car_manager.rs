@@ -663,6 +663,7 @@ impl CarManager {
                 | CommandType::SetNightMode
                 | CommandType::SetLimitedUI
                 | CommandType::ChangeMapZoomLevel
+                | CommandType::UpdateViewArea
                 | CommandType::ShowUI => ProxyType::Proxy,
                 // Some cars won't queue more than one HID command at a time, and waiting for iPhone's response
                 // generates too much latency.

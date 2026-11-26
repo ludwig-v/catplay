@@ -31,6 +31,7 @@ pub enum Command {
     RequestUI(CommandRequestUI),
     // Display selection is end-to-end. Retain the full plist, including per-display options.
     ShowUI(Dictionary),
+    UpdateViewArea(Dictionary),
     SuggestUI(Dictionary),
     SetNightMode(CommandSetNightMode),
     SetLimitedUI(CommandSetLimitedUI),
@@ -52,6 +53,7 @@ impl Command {
             Command::HidSetInputMode(_) => CommandType::HidSetInputMode,
             Command::RequestSiri(_) => CommandType::RequestSiri,
             Command::RequestUI(_) => CommandType::RequestUI,
+            Command::UpdateViewArea(_) => CommandType::UpdateViewArea,
             Command::ShowUI(_) => CommandType::ShowUI,
             Command::SuggestUI(_) => CommandType::SuggestUI,
             Command::SetNightMode(_) => CommandType::SetNightMode,
@@ -125,6 +127,11 @@ impl Serialize for Command {
             Command::HidSetInputMode(data) => map.serialize_entry("params", data)?,
             Command::RequestSiri(data) => map.serialize_entry("params", data)?,
             Command::RequestUI(data) => map.serialize_entry("params", data)?,
+            Command::UpdateViewArea(fields) => {
+                for (key, value) in fields.iter() {
+                    map.serialize_entry(key, value)?;
+                }
+            }
             Command::ShowUI(data) | Command::SuggestUI(data) => map.serialize_entry("params", data)?,
             Command::SetNightMode(data) => map.serialize_entry("params", data)?,
             Command::SetLimitedUI(data) => map.serialize_entry("params", data)?,
@@ -165,6 +172,7 @@ impl<'de> Deserialize<'de> for Command {
             CommandType::HidSetInputMode => from_value(&from_nested(&mut map)?).map(Command::HidSetInputMode),
             CommandType::RequestSiri => from_value(&from_nested(&mut map)?).map(Command::RequestSiri),
             CommandType::RequestUI => from_value(&from_nested(&mut map)?).map(Command::RequestUI),
+            CommandType::UpdateViewArea => Ok(Command::UpdateViewArea(map)),
             CommandType::ShowUI => from_value(&from_nested(&mut map)?).map(Command::ShowUI),
             CommandType::SuggestUI => from_value(&from_nested(&mut map)?).map(Command::SuggestUI),
             CommandType::SetNightMode => from_value(&from_nested(&mut map)?).map(Command::SetNightMode),
@@ -294,6 +302,26 @@ mod tests {
             let bytes = command.serialize_caching(&mut codec).unwrap();
             assert_eq!(from_bytes::<Value>(&bytes).unwrap(), Value::Dictionary(message));
         }
+    }
+
+    #[test]
+    fn update_view_area_preserves_display_and_transition_fields() {
+        let mut params = Dictionary::new();
+        params.insert("uuid".into(), "cluster".into());
+        params.insert("viewAreaIndex".into(), 1u64.into());
+        params.insert("animationDurationMillis".into(), 250u64.into());
+        params.insert("adjacentViewAreas".into(), Value::Array(vec![0u64.into()]));
+        let mut message = Dictionary::new();
+        message.insert("type".into(), "updateViewArea".into());
+        message.insert("params".into(), params.into());
+        message.insert("extension".into(), Value::Data(vec![1, 2]));
+        let mut bytes = Vec::new();
+        to_writer_binary(&mut bytes, &message).unwrap();
+        let mut codec = catplay_plist::CachingSerializer::default();
+        let cmd = Command::deserialize_caching(&bytes, &mut codec).unwrap();
+        assert_eq!(cmd.get_type().as_str(), "updateViewArea");
+        let sent = cmd.serialize_caching(&mut codec).unwrap();
+        assert_eq!(from_bytes::<Value>(&sent).unwrap(), Value::Dictionary(message));
     }
 
     #[test]
