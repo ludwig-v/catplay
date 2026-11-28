@@ -77,6 +77,48 @@ enum CarManagerError {
     TxDisconnect(#[from] AirPlayTransmitterSessionError),
 }
 
+/// Remember the head unit as `<Model>_CPW_<id>` (e.g. `Peugeot_P84_MV_CPW_5EF5`) so the dongle
+/// is named after it, and stays distinguishable from another dongle in an identical car.
+fn save_vehicle_label(dir: &std::path::Path, manufacturer: &str, model: &str, unit_id: &str) {
+    let pick = [model, manufacturer].into_iter().map(str::trim).find(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case("unknown") && !s.eq_ignore_ascii_case("carplay")
+    });
+    let Some(raw) = pick else { return };
+    // Keep the first two words only: `Peugeot P84 MV` -> `Peugeot_P84`.
+    let raw = raw.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    let base: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        .map(|c| if c == ' ' { '_' } else { c })
+        .take(20)
+        .collect();
+    let base = base.trim_matches('_');
+    if base.is_empty() {
+        return;
+    }
+    let mut label = format!("{base}_CPW");
+    let hex: String = unit_id.chars().filter(char::is_ascii_hexdigit).collect();
+    if hex.len() >= 4 {
+        label.push('_');
+        label.push_str(&hex[hex.len() - 4..].to_ascii_uppercase());
+    }
+    let path = dir.join("catplay_vehicle.txt");
+    if std::fs::read_to_string(&path).is_ok_and(|old| old.trim() == label) {
+        return;
+    }
+    match std::fs::write(&path, &label) {
+        Ok(()) => {
+            log::info!("Stored vehicle name {label:?}");
+            // The names are applied at boot: restart once, now, before the iPhone pairs.
+            log::warn!("Vehicle name changed: rebooting in 3s to apply it");
+            let _ = std::process::Command::new("sh")
+                .args(["-c", "sync; sleep 3; reboot"])
+                .spawn();
+        }
+        Err(err) => log::warn!("Cannot store vehicle name: {err}"),
+    }
+}
+
 impl CarManager {
     pub async fn new(
         car: TeardownGuard<AirPlayTransmitterProxyRef>,
@@ -84,6 +126,10 @@ impl CarManager {
         persist_dir: Option<PathBuf>,
     ) -> RtspResult<Self> {
         let info = car.info_cached();
+        if let Some(dir) = persist_dir.as_ref() {
+            let unit_id = info.bluetooth_ids.first().unwrap_or(&info.device_id);
+            save_vehicle_label(dir, &info.manufacturer, &info.model, unit_id);
+        }
         let car_media_clock = car.media_clock();
         let screen = info.displays.first().ok_or(RtspError::Unknown)?;
 
